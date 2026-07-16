@@ -205,3 +205,21 @@ def extract_audio(source: Path, destination: Path, sample_rate: int = 16000, dur
         destination.unlink(missing_ok=True)
         raise MediaEngineError(error[-3000:] or "Không thể tách audio")
     return destination
+
+
+def burn_ass_subtitles(source: Path, ass_path: Path, destination: Path, duration_ms: int = 0,
+                       progress_callback: Callable[[int], None] | None = None,
+                       is_cancelled: Callable[[], bool] | None = None) -> Path:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    executable = find_ffmpeg()
+    filter_path = str(ass_path.resolve()).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
+    command = [
+        executable, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
+        "-vf", f"ass='{filter_path}'", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(destination),
+    ]
+    return_code, error = _run_progress_job(command, duration_ms, progress_callback, is_cancelled)
+    if return_code != 0 or not destination.is_file():
+        destination.unlink(missing_ok=True)
+        raise MediaEngineError(error[-3000:] or "Không thể render preview phụ đề")
+    return destination

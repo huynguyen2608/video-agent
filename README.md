@@ -61,6 +61,17 @@ MVP hiện có:
 - Import SRT, chỉnh timestamp/nội dung bằng bảng timeline, kiểm tra overlap và xuất SRT UTF-8.
 - Media engine đã có API tạo proxy H.264/AAC và tách WAV mono 16 kHz để nối STT.
 - Job Center chạy tạo proxy/tách audio ở thread nền, hiển thị tiến độ, hỗ trợ hủy và cache artifact theo project.
+- Job Center hiển thị tên job, giai đoạn thực tế, phần trăm, thời gian đã chạy và màu trạng thái đang chạy/hoàn tất/lỗi/đã hủy.
+- Downloader adapter dùng `yt-dlp` để kiểm tra metadata và tải URL công khai Douyin/Bilibili qua Job Center; không vượt đăng nhập/DRM.
+- Với Douyin yêu cầu fresh cookies, người dùng có thể chủ động chọn đọc phiên Edge/Chrome/Firefox; cookie không được lưu vào project.
+- Nếu browser profile không đọc được, có thể chọn `cookies.txt` định dạng Netscape; ứng dụng sao chép file vào vùng dữ liệu riêng và không lưu đường dẫn nguồn vào project.
+- Cookie được sao chép vào AppData và ghi nhớ giữa các lần mở ứng dụng; khối cung cấp cookie tự ẩn cho tới khi người dùng chọn `Thay cookie` hoặc cookie lỗi.
+- Nút `Tạo từ browser` tự xuất riêng cookie thuộc domain Douyin vào vùng dữ liệu ứng dụng và dùng lại cho các lần sau.
+- STT local dùng `faster-whisper small` CPU int8, tự tách audio 16 kHz, VAD bỏ khoảng im lặng, tạo cue có timestamp và cache transcript theo project.
+- Trang Lời thoại dùng splitter responsive với kích thước tối thiểu; preview tự hiển thị frame đầu và fallback sang proxy khi codec gốc không phát được.
+- URL hợp lệ được kiểm tra và tải trong một thao tác; tải xong ứng dụng tự chuyển sang trang Lời thoại.
+- Dịch offline Trung → Việt bằng MarianMT, giữ nguyên timestamp và dùng bộ nhớ dịch theo hash để chỉ dịch lại cue đã thay đổi.
+- Tạo ASS theo preset/vị trí, hỗ trợ song ngữ và burn preview H.264/AAC bằng FFmpeg; kết quả tự nạp vào màn hình Lời thoại.
 - Downloader, FFmpeg, STT, dịch và TTS có điểm nối rõ ràng nhưng chưa tạo kết quả giả khi engine chưa được cấu hình.
 
 ## Bộ tài liệu

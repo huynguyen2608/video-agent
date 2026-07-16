@@ -41,6 +41,7 @@ class JobRecord:
     progress: int = 0
     output_path: str = ""
     error: str = ""
+    stage: str = ""
 
     @property
     def display_name(self) -> str:
@@ -85,6 +86,8 @@ class Project:
     asset: MediaAsset = field(default_factory=MediaAsset)
     settings: PipelineSettings = field(default_factory=PipelineSettings)
     subtitle_cues: list[SubtitleCue] = field(default_factory=list)
+    translation_cues: list[SubtitleCue] = field(default_factory=list)
+    translation_language: str = ""
     jobs: list[JobRecord] = field(default_factory=list)
     completed_steps: list[str] = field(default_factory=list)
 
@@ -104,6 +107,8 @@ class Project:
             asset=MediaAsset(**payload.get("asset", {})),
             settings=PipelineSettings(**payload.get("settings", {})),
             subtitle_cues=[SubtitleCue(**cue) for cue in payload.get("subtitle_cues", [])],
+            translation_cues=[SubtitleCue(**cue) for cue in payload.get("translation_cues", [])],
+            translation_language=payload.get("translation_language", ""),
             jobs=[JobRecord(**job) for job in payload.get("jobs", [])],
             completed_steps=list(payload.get("completed_steps", [])),
         )

@@ -9,8 +9,8 @@ QMainWindow, #Root { background: #0b1020; }
     background: #10172a;
     border-bottom: 1px solid #26314c;
 }
-#Brand { font-size: 19px; font-weight: 700; color: #f5f7ff; }
-#ProjectName { color: #9aa7c2; }
+#Brand { font-size: 16px; font-weight: 700; color: #f5f7ff; }
+#ProjectName { color: #9aa7c2; font-size: 11px; }
 #Sidebar {
     background: #0e1527;
     border-right: 1px solid #26314c;
@@ -57,7 +57,7 @@ QFrame#DropCard {
     border-radius: 14px;
 }
 QFrame#DropCard:hover { background: #132541; border-color: #5ea6ff; }
-QLabel#Title { font-size: 24px; font-weight: 700; color: #f6f8ff; }
+QLabel#Title { font-size: 20px; font-weight: 700; color: #f6f8ff; }
 QLabel#SectionTitle { font-size: 16px; font-weight: 650; color: #f0f4ff; }
 QLabel#Muted { color: #8f9bb3; }
 QLabel#Badge { background: #143929; color: #66dda0; padding: 4px 9px; border-radius: 8px; }
@@ -84,8 +84,10 @@ QProgressBar { background: #0c1425; border: 0; border-radius: 5px; height: 9px; 
 QProgressBar::chunk { background: #3b8df5; border-radius: 5px; }
 QSlider::groove:horizontal { height: 5px; background: #263451; border-radius: 2px; }
 QSlider::handle:horizontal { width: 15px; margin: -5px 0; background: #64a9ff; border-radius: 7px; }
+QSplitter::handle { background: #26314c; }
+QSplitter::handle:horizontal { width: 4px; margin: 8px 0; }
+QSplitter::handle:vertical { height: 4px; margin: 0 8px; }
 QScrollArea { border: 0; background: transparent; }
 QStatusBar { background: #0d1425; color: #8390a8; border-top: 1px solid #26314c; }
 QMessageBox { background: #111a2e; }
 """
-
