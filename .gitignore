@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.videoagent.json.tmp
+.pytest_cache/
+build/
+dist/
+
