@@ -6,7 +6,7 @@ set "BUNDLED_PYTHON=C:\Users\Admin\.cache\codex-runtimes\codex-primary-runtime\d
 
 where python >nul 2>nul
 if not errorlevel 1 (
-    python -c "import PySide6, imageio_ffmpeg, av, yt_dlp, faster_whisper, transformers, torch, sentencepiece" >nul 2>nul
+    python -c "import PySide6, imageio_ffmpeg, av, yt_dlp, faster_whisper, transformers, torch, sentencepiece, piper" >nul 2>nul
     if not errorlevel 1 (
         python -m video_agent %*
         goto :done
@@ -14,7 +14,7 @@ if not errorlevel 1 (
 )
 
 if exist "%BUNDLED_PYTHON%" (
-    "%BUNDLED_PYTHON%" -c "import PySide6, imageio_ffmpeg, av, yt_dlp, faster_whisper, transformers, torch, sentencepiece" >nul 2>nul
+    "%BUNDLED_PYTHON%" -c "import PySide6, imageio_ffmpeg, av, yt_dlp, faster_whisper, transformers, torch, sentencepiece, piper" >nul 2>nul
     if errorlevel 1 goto :missing
     "%BUNDLED_PYTHON%" -m video_agent %*
     goto :done

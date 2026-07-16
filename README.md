@@ -2,9 +2,7 @@
 
 Tài liệu đặc tả cho ứng dụng desktop xử lý, bản địa hóa và xuất bản video từ Douyin/Bilibili hoặc tệp cục bộ.
 
-> Trạng thái: **giai đoạn phân tích — chưa triển khai mã nguồn**.
-
-> Trạng thái hiện tại: **MVP desktop 0.1 đang được triển khai**. Import local, preview, lưu/mở project và khung workflow đã hoạt động; các media/AI adapter tiếp tục được nối theo roadmap.
+> Trạng thái hiện tại: **MVP desktop hoạt động cục bộ**. Pipeline gồm import/tải, STT, dịch, phụ đề, lồng tiếng Việt/Anh, biên tập cơ bản, Quality Gate và xuất gói 3 tệp đã được nối và kiểm thử tự động.
 
 ## Chạy MVP
 
@@ -72,7 +70,9 @@ MVP hiện có:
 - URL hợp lệ được kiểm tra và tải trong một thao tác; tải xong ứng dụng tự chuyển sang trang Lời thoại.
 - Dịch offline Trung → Việt bằng MarianMT, giữ nguyên timestamp và dùng bộ nhớ dịch theo hash để chỉ dịch lại cue đã thay đổi.
 - Tạo ASS theo preset/vị trí, hỗ trợ song ngữ và burn preview H.264/AAC bằng FFmpeg; kết quả tự nạp vào màn hình Lời thoại.
-- Downloader, FFmpeg, STT, dịch và TTS có điểm nối rõ ràng nhưng chưa tạo kết quả giả khi engine chưa được cấu hình.
+- Bộ xuất tạo `full-video.mp4`, `short-video.mp4` và `publish-content.md`; video ngắn được cắt từ đầu video theo độ dài 50–300 giây và có thể đổi tỉ lệ.
+- Video dài hơn 15 phút được tách audio thành từng đoạn tối đa 15 phút để STT cục bộ, sau đó ghép lại timestamp.
+- Giọng Piper tiếng Việt và Windows Speech tiếng Anh chạy local, không sử dụng quota; tính khả dụng phụ thuộc model/voice đã cài trên máy.
 
 ## Bộ tài liệu
 

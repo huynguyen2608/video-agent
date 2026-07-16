@@ -1,5 +1,12 @@
 # 06 — Lộ trình phát triển
 
+## Trạng thái triển khai hiện tại
+
+- Giai đoạn 0 và các hạng mục chính của giai đoạn 1–3 đã có trong MVP: nhập local/URL, Job Center, probe/proxy, STT, dịch local, phụ đề ASS, lồng tiếng local, biên tập cơ bản, Quality Gate và gói xuất ba tệp.
+- Video dài được chia audio theo đoạn tối đa 15 phút cho STT; timestamp được cộng bù khi ghép transcript.
+- Giai đoạn 4 và backlog vẫn là hướng phát triển tiếp theo: batch queue, resume render theo đoạn, quản lý model/driver sâu hơn, telemetry opt-in, accessibility và các provider mở rộng.
+- Các tính năng liên quan đến Content ID, che giấu fingerprint hay né bản quyền không nằm trong phạm vi sản phẩm.
+
 ## Giai đoạn 0 — Chốt đặc tả và prototype UI
 
 - Chốt hệ điều hành, mức offline, phần cứng mục tiêu và provider.

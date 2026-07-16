@@ -30,6 +30,13 @@ class MediaAsset:
     container_format: str = ""
     proxy_path: str = ""
     extracted_audio_path: str = ""
+    dubbed_video_path: str = ""
+
+    @property
+    def display_name(self) -> str:
+        if self.path:
+            return Path(self.path).name
+        return self.source_url or "Chưa có video"
 
 
 @dataclass
@@ -42,13 +49,6 @@ class JobRecord:
     output_path: str = ""
     error: str = ""
     stage: str = ""
-
-    @property
-    def display_name(self) -> str:
-        if self.path:
-            return Path(self.path).name
-        return self.source_url or "Chưa có video"
-
 
 @dataclass
 class PipelineSettings:

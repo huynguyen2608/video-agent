@@ -13,7 +13,7 @@ STYLE_PRESETS = {
     "Tùy chỉnh": ("&H00FFFFFF", "&H00000000", "&H64000000", 0),
 }
 
-POSITION = {"Dưới": (2, 52), "Giữa": (5, 30), "Trên": (8, 42), "Kéo trực tiếp trên preview": (2, 52)}
+POSITION = {"Dưới": (2, 52), "Giữa": (5, 30), "Trên": (8, 42), "Kéo trực tiếp trên preview": (2, 52), "Tự chọn vị trí": (2, 52)}
 
 
 def _ass_time(milliseconds: int) -> str:
@@ -55,4 +55,3 @@ def write_ass(path: Path, cues: list[SubtitleCue], width: int, height: int, pres
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(build_ass(cues, width, height, preset, position), encoding="utf-8-sig")
     return path
-

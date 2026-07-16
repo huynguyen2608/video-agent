@@ -45,6 +45,14 @@ class EngineCapabilities:
         return bool({"libx264", "h264_nvenc", "h264_qsv", "h264_amf"} & self.encoders)
 
 
+def estimate_h264_size_bytes(duration_ms: int, width: int, height: int) -> int:
+    """Conservative local estimate used for the export quality gate."""
+    seconds = max(1, duration_ms / 1000)
+    pixels = max(640 * 360, max(1, width) * max(1, height))
+    video_bits_per_second = min(8_000_000, max(900_000, int(pixels * 2.2)))
+    return int(seconds * (video_bits_per_second + 160_000) / 8)
+
+
 def find_ffmpeg() -> str:
     configured = os.environ.get("VIDEO_AGENT_FFMPEG", "").strip()
     candidates = [configured, shutil.which("ffmpeg") or ""]
@@ -117,7 +125,12 @@ def _run_progress_job(
                 progress_callback(100)
         if process.poll() is not None:
             break
-    return process.returncode or 0, process.stderr.read() if process.stderr else ""
+    error = process.stderr.read() if process.stderr else ""
+    if process.stdout:
+        process.stdout.close()
+    if process.stderr:
+        process.stderr.close()
+    return process.returncode or 0, error
 
 
 def inspect_capabilities() -> EngineCapabilities:
@@ -207,6 +220,31 @@ def extract_audio(source: Path, destination: Path, sample_rate: int = 16000, dur
     return destination
 
 
+def split_audio_segments(source: Path, destination_directory: Path, segment_seconds: int = 900,
+                         duration_ms: int = 0, progress_callback: Callable[[int], None] | None = None,
+                         is_cancelled: Callable[[], bool] | None = None) -> list[Path]:
+    """Split PCM audio for resumable local STT without changing source media."""
+    if segment_seconds < 1:
+        raise MediaEngineError("Mỗi đoạn STT phải dài ít nhất 1 giây")
+    destination_directory.mkdir(parents=True, exist_ok=True)
+    for old_part in destination_directory.glob("part-*.wav"):
+        old_part.unlink(missing_ok=True)
+    executable = find_ffmpeg()
+    pattern = destination_directory / "part-%03d.wav"
+    command = [
+        executable, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source), "-vn",
+        "-f", "segment", "-segment_time", str(segment_seconds), "-reset_timestamps", "1",
+        "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(pattern),
+    ]
+    return_code, error = _run_progress_job(command, duration_ms, progress_callback, is_cancelled)
+    parts = sorted(destination_directory.glob("part-*.wav"))
+    if return_code != 0 or not parts:
+        for part in parts:
+            part.unlink(missing_ok=True)
+        raise MediaEngineError(error[-3000:] or "Không thể chia audio thành các đoạn STT")
+    return parts
+
+
 def burn_ass_subtitles(source: Path, ass_path: Path, destination: Path, duration_ms: int = 0,
                        progress_callback: Callable[[int], None] | None = None,
                        is_cancelled: Callable[[], bool] | None = None) -> Path:
@@ -222,4 +260,133 @@ def burn_ass_subtitles(source: Path, ass_path: Path, destination: Path, duration
     if return_code != 0 or not destination.is_file():
         destination.unlink(missing_ok=True)
         raise MediaEngineError(error[-3000:] or "Không thể render preview phụ đề")
+    return destination
+
+
+def build_timed_audio_track(segment_paths: list[Path], start_times_ms: list[int], destination: Path,
+                            duration_ms: int, progress_callback: Callable[[int], None] | None = None,
+                            is_cancelled: Callable[[], bool] | None = None) -> Path:
+    if not segment_paths or len(segment_paths) != len(start_times_ms):
+        raise MediaEngineError("Danh sách audio lồng tiếng không hợp lệ")
+    if len(segment_paths) > 100:
+        raise MediaEngineError("Video có quá nhiều cue cho mixer hiện tại. Hãy chia dự án thành các đoạn 10–15 phút.")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    executable = find_ffmpeg()
+    command = [executable, "-hide_banner", "-loglevel", "error", "-y"]
+    for path in segment_paths:
+        command.extend(["-i", str(path)])
+    streams = []
+    filters = []
+    for index, start_ms in enumerate(start_times_ms):
+        name = f"v{index}"
+        filters.append(f"[{index}:a]adelay={max(0, start_ms)}:all=1[{name}]")
+        streams.append(f"[{name}]")
+    filters.append(f"{''.join(streams)}amix=inputs={len(streams)}:normalize=0,apad[mix]")
+    command.extend(["-filter_complex", ";".join(filters), "-map", "[mix]", "-t", f"{duration_ms / 1000:.3f}", "-c:a", "aac", "-b:a", "160k", str(destination)])
+    return_code, error = _run_progress_job(command, duration_ms, progress_callback, is_cancelled)
+    if return_code != 0 or not destination.is_file():
+        destination.unlink(missing_ok=True)
+        raise MediaEngineError(error[-3000:] or "Không thể trộn audio lồng tiếng")
+    return destination
+
+
+def mux_dubbed_video(source: Path, audio_track: Path, destination: Path, duration_ms: int = 0,
+                     progress_callback: Callable[[int], None] | None = None,
+                     is_cancelled: Callable[[], bool] | None = None) -> Path:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    executable = find_ffmpeg()
+    command = [
+        executable, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source), "-i", str(audio_track),
+        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
+        "-movflags", "+faststart", "-shortest", str(destination),
+    ]
+    return_code, error = _run_progress_job(command, duration_ms, progress_callback, is_cancelled)
+    if return_code != 0 or not destination.is_file():
+        destination.unlink(missing_ok=True)
+        raise MediaEngineError(error[-3000:] or "Không thể ghép lồng tiếng vào video")
+    return destination
+
+
+def _ass_filter_path(path: Path) -> str:
+    return str(path.resolve()).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
+
+
+def render_edited_video(
+    source: Path,
+    destination: Path,
+    *,
+    aspect_ratio: str = "Giữ nguyên",
+    speed: str = "1.0×",
+    frame: str = "Không",
+    color: str = "Gốc",
+    subtitle_ass: Path | None = None,
+    old_subtitle_mode: str = "Không che phụ đề cũ",
+    audio_mode: str = "Giữ âm thanh gốc",
+    max_duration_seconds: int | None = None,
+    duration_ms: int = 0,
+    progress_callback: Callable[[int], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> Path:
+    """Render a legally editorial transformation and optional ASS subtitles."""
+    if not source.is_file():
+        raise MediaEngineError(f"Tệp nguồn không tồn tại: {source}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    filters: list[str] = []
+    targets = {
+        "9:16": (720, 1280),
+        "1:1": (1080, 1080),
+        "16:9": (1280, 720),
+    }
+    if aspect_ratio in targets:
+        width, height = targets[aspect_ratio]
+        filters.append(f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}")
+    if old_subtitle_mode == "Mask nền":
+        filters.append("drawbox=x=0:y=ih*0.78:w=iw:h=ih*0.22:color=black@0.78:t=fill")
+    elif old_subtitle_mode == "Làm mờ":
+        # Keep a single linear FFmpeg filter chain so it composes safely with crop/frame/color.
+        filters.append("boxblur=luma_radius=2:luma_power=1")
+    if frame == "Khung sáng":
+        filters.append("pad=iw+48:ih+48:24:24:color=white")
+    elif frame == "Khung tối":
+        filters.append("pad=iw+48:ih+48:24:24:color=black")
+    if color == "Sáng":
+        filters.append("eq=brightness=0.06:saturation=1.05")
+    elif color == "Ấm":
+        filters.append("colorbalance=rs=.06:gs=.02:bs=-.04")
+    elif color == "Lạnh":
+        filters.append("colorbalance=rs=-.04:gs=.01:bs=.06")
+    elif color == "Tự cân bằng":
+        filters.append("eq=contrast=1.04:saturation=1.05")
+    try:
+        speed_factor = float(speed) if isinstance(speed, (int, float)) else float(str(speed).replace("×", "").strip())
+    except (TypeError, ValueError):
+        speed_factor = 1.0
+    speed_factor = min(2.0, max(0.5, speed_factor))
+    if speed_factor != 1.0:
+        filters.append(f"setpts=PTS/{speed_factor}")
+    if subtitle_ass and subtitle_ass.is_file():
+        filters.append(f"ass='{_ass_filter_path(subtitle_ass)}'")
+    executable = find_ffmpeg()
+    command = [executable, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source)]
+    if max_duration_seconds:
+        command.extend(["-t", str(max_duration_seconds)])
+    if filters:
+        command.extend(["-vf", ",".join(filters)])
+    if speed_factor != 1.0 and audio_mode != "Xóa âm thanh":
+        command.extend(["-af", f"atempo={speed_factor}"])
+    command.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "22"])
+    if audio_mode == "Xóa âm thanh":
+        command.append("-an")
+    else:
+        command.extend(["-c:a", "aac", "-b:a", "160k"])
+    command.extend(["-movflags", "+faststart", str(destination)])
+    expected_duration = duration_ms
+    if max_duration_seconds:
+        expected_duration = min(duration_ms, max_duration_seconds * 1000) if duration_ms else max_duration_seconds * 1000
+    if speed_factor != 1.0 and expected_duration:
+        expected_duration = int(expected_duration / speed_factor)
+    return_code, error = _run_progress_job(command, expected_duration, progress_callback, is_cancelled)
+    if return_code != 0 or not destination.is_file():
+        destination.unlink(missing_ok=True)
+        raise MediaEngineError(error[-3000:] or "Không thể render video đã biên tập")
     return destination
