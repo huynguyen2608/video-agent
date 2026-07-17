@@ -81,8 +81,8 @@ class PipelineSettings:
     export_preset: str = "TikTok / Reels"
     rights_note: str = ""
     title_text: str = ""
-    title_width: int = 360
-    title_height: int = 90
+    title_width: int = 200
+    title_height: int = 40
 
 
 @dataclass

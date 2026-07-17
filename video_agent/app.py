@@ -503,6 +503,8 @@ class ControlWheelGuard(QObject):
 
 class SubtitleOverlay(QLabel):
     """Draggable, resizable subtitle guide displayed over the video preview."""
+    resized = Signal(int, int)
+
     def __init__(self, parent, text: str = "Phụ đề xem trước"):
         super().__init__(text, parent)
         self._drag_offset = None
@@ -533,6 +535,7 @@ class SubtitleOverlay(QLabel):
             width = max(self.minimumWidth(), self.width() + point.x() - self._drag_offset.x())
             height = max(self.minimumHeight(), self.height() + point.y() - self._drag_offset.y())
             self.resize(min(width, parent.width()), min(height, parent.height()))
+            self.resized.emit(self.width(), self.height())
         else:
             target = self.pos() + point - self._drag_offset
             target.setX(max(0, min(target.x(), parent.width() - self.width())))
@@ -982,6 +985,9 @@ class MainWindow(QMainWindow):
         self.subtitle_overlay = SubtitleOverlay(self.preview_stage)
         self.subtitle_overlay.move(40, 120)
         self.title_overlay = SubtitleOverlay(self.preview_stage, "Tiêu đề video")
+        self.title_overlay.setMinimumSize(40, 30)
+        self.title_overlay.resize(200, 40)
+        self.title_overlay.resized.connect(self._title_overlay_resized)
         self.title_overlay.setStyleSheet(
             "background: rgba(10, 20, 40, 210); color: white; border: 2px solid #f0b84a; "
             "border-radius: 5px; font-size: 20px; font-weight: 700; padding: 4px;"
@@ -1150,15 +1156,18 @@ class MainWindow(QMainWindow):
 
         self.title_text = QLineEdit()
         self.title_text.setPlaceholderText("Tiêu đề hiển thị trên video (để trống để tắt)")
-        self.title_width = QSpinBox(); self.title_width.setRange(120, 3840); self.title_width.setValue(360); self.title_width.setSuffix(" px")
-        self.title_height = QSpinBox(); self.title_height.setRange(36, 2160); self.title_height.setValue(90); self.title_height.setSuffix(" px")
+        self.title_width = QSpinBox(); self.title_width.setRange(40, 3840); self.title_width.setValue(200); self.title_width.setSuffix(" px")
+        self.title_height = QSpinBox(); self.title_height.setRange(30, 2160); self.title_height.setValue(40); self.title_height.setSuffix(" px")
         self.title_text.textChanged.connect(self._update_title_overlay)
         self.title_width.valueChanged.connect(self._update_title_overlay)
         self.title_height.valueChanged.connect(self._update_title_overlay)
-        form.addWidget(self._label("Tiêu đề trên video", "Muted")); form.addWidget(self.title_text)
-        form.addWidget(self._label("Khung tiêu đề (rộng / cao)", "Muted"))
+        title_section_label = self._label("Tiêu đề trên video", "Muted")
+        title_size_label = self._label("Khung tiêu đề (rộng / cao)", "Muted")
         title_size = QHBoxLayout(); title_size.addWidget(self.title_width); title_size.addWidget(self.title_height)
-        form.addLayout(title_size)
+        form.insertLayout(0, title_size)
+        form.insertWidget(0, title_size_label)
+        form.insertWidget(0, self.title_text)
+        form.insertWidget(0, title_section_label)
         form.addStretch()
 
         export, form = self._tool_tab()
