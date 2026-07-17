@@ -23,6 +23,11 @@ SUPPORTED_HOSTS = (
     "b23.tv",
 )
 
+PLATFORM_HOSTS = {
+    "douyin": ("douyin.com", "iesdouyin.com"),
+    "bilibili": ("bilibili.com", "b23.tv"),
+}
+
 
 @dataclass(frozen=True)
 class SourceInfo:
@@ -32,6 +37,7 @@ class SourceInfo:
     duration_seconds: int
     thumbnail: str
     extractor: str
+    platform: str = ""
 
 
 def validate_source_url(url: str) -> str:
@@ -45,6 +51,16 @@ def validate_source_url(url: str) -> str:
         if modal_id.isdigit():
             return f"https://www.douyin.com/video/{modal_id}"
     return value
+
+
+def detect_source_platform(url: str) -> str:
+    """Return the supported platform name after normalizing the URL."""
+    value = validate_source_url(url)
+    host = (urlparse(value).hostname or "").lower()
+    for platform, domains in PLATFORM_HOSTS.items():
+        if any(host == domain or host.endswith("." + domain) for domain in domains):
+            return platform
+    raise DownloaderError("Không thể nhận diện nền tảng từ URL này.")
 
 
 class _QuietLogger:
@@ -65,10 +81,13 @@ def _cookie_option(browser: str | None):
     return (browser,) if browser in {"edge", "chrome", "firefox"} else None
 
 
-def export_douyin_cookies(browser: str, destination: Path, profile: str | None = None,
+def export_platform_cookies(browser: str, destination: Path, platform: str, profile: str | None = None,
                            stage_callback: Callable[[str], None] | None = None) -> tuple[Path, int]:
     if browser not in {"edge", "chrome", "firefox"}:
         raise DownloaderError("Hãy chọn Edge, Chrome hoặc Firefox trước khi tạo cookies.txt.")
+    domains = PLATFORM_HOSTS.get(platform)
+    if not domains:
+        raise DownloaderError("Nền tảng cookie không được hỗ trợ.")
     destination.parent.mkdir(parents=True, exist_ok=True)
     if stage_callback:
         stage_callback(f"Đang tìm profile {browser.title()}")
@@ -83,7 +102,7 @@ def export_douyin_cookies(browser: str, destination: Path, profile: str | None =
         stage_callback("Đang lọc cookie thuộc Douyin")
     for cookie in source_jar:
         domain = (cookie.domain or "").lower()
-        if "douyin.com" in domain or "iesdouyin.com" in domain:
+        if any(domain == item or domain.endswith("." + item) for item in domains):
             filtered.set_cookie(cookie)
     count = len(filtered)
     if count == 0:
@@ -95,6 +114,12 @@ def export_douyin_cookies(browser: str, destination: Path, profile: str | None =
     except OSError as error:
         raise DownloaderError(f"Không thể lưu cookies.txt: {error}") from error
     return destination, count
+
+
+def export_douyin_cookies(browser: str, destination: Path, profile: str | None = None,
+                           stage_callback: Callable[[str], None] | None = None) -> tuple[Path, int]:
+    """Backward-compatible wrapper used by existing callers and tests."""
+    return export_platform_cookies(browser, destination, "douyin", profile, stage_callback)
 
 
 def inspect_source(url: str, cookie_browser: str | None = None, cookie_file: str | None = None,
@@ -134,6 +159,7 @@ def inspect_source(url: str, cookie_browser: str | None = None, cookie_file: str
         duration_seconds=int(info.get("duration") or 0),
         thumbnail=info.get("thumbnail") or "",
         extractor=info.get("extractor_key") or info.get("extractor") or "",
+        platform=detect_source_platform(value),
     )
 
 
@@ -145,6 +171,7 @@ def download_video(
     cookie_browser: str | None = None,
     cookie_file: str | None = None,
     stage_callback: Callable[[str], None] | None = None,
+    max_height: int = 1080,
 ) -> Path:
     value = validate_source_url(url)
     output_directory.mkdir(parents=True, exist_ok=True)
@@ -171,7 +198,7 @@ def download_video(
         "no_warnings": True,
         "noplaylist": True,
         "restrictfilenames": True,
-        "format": "bv*[height<=1080]+ba/b[height<=1080]/b",
+        "format": f"bv*[height<={max_height}]+ba/b[height<={max_height}]/b",
         "merge_output_format": "mp4",
         "outtmpl": str(output_directory / "source.%(ext)s"),
         "ffmpeg_location": find_ffmpeg(),

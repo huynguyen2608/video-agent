@@ -50,6 +50,20 @@ class JobRecord:
     error: str = ""
     stage: str = ""
 
+
+@dataclass
+class QueueItem:
+    """A persistent download request. Items never modify the current editor asset."""
+    id: str = field(default_factory=lambda: str(uuid4()))
+    url: str = ""
+    platform: str = ""
+    title: str = ""
+    status: str = "pending"
+    progress: int = 0
+    output_path: str = ""
+    error: str = ""
+
+
 @dataclass
 class PipelineSettings:
     source_language: str = "Tự động nhận diện"
@@ -62,6 +76,13 @@ class PipelineSettings:
     subtitle_style: str = "Trắng viền đen"
     short_duration_seconds: int = 90
     short_aspect_ratio: str = "9:16"
+    performance_profile: str = "Máy yếu"
+    stt_segment_seconds: int = 600
+    export_preset: str = "TikTok / Reels"
+    rights_note: str = ""
+    title_text: str = ""
+    title_width: int = 360
+    title_height: int = 90
 
 
 @dataclass
@@ -89,6 +110,7 @@ class Project:
     translation_cues: list[SubtitleCue] = field(default_factory=list)
     translation_language: str = ""
     jobs: list[JobRecord] = field(default_factory=list)
+    queue_items: list[QueueItem] = field(default_factory=list)
     completed_steps: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -110,6 +132,7 @@ class Project:
             translation_cues=[SubtitleCue(**cue) for cue in payload.get("translation_cues", [])],
             translation_language=payload.get("translation_language", ""),
             jobs=[JobRecord(**job) for job in payload.get("jobs", [])],
+            queue_items=[QueueItem(**item) for item in payload.get("queue_items", [])],
             completed_steps=list(payload.get("completed_steps", [])),
         )
 

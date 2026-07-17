@@ -1,6 +1,9 @@
 import unittest
 
-from video_agent.downloader import DownloaderError, _QuietLogger, _friendly_error, export_douyin_cookies, validate_source_url
+from video_agent.downloader import (
+    DownloaderError, _QuietLogger, _friendly_error, detect_source_platform,
+    export_douyin_cookies, validate_source_url,
+)
 
 
 class DownloaderTests(unittest.TestCase):
@@ -11,6 +14,11 @@ class DownloaderTests(unittest.TestCase):
     def test_normalizes_douyin_jingxuan_modal_url(self):
         actual = validate_source_url("https://www.douyin.com/jingxuan?modal_id=7663064561997679926")
         self.assertEqual(actual, "https://www.douyin.com/video/7663064561997679926")
+
+    def test_detects_platform_for_supported_urls(self):
+        self.assertEqual(detect_source_platform("https://www.douyin.com/video/123"), "douyin")
+        self.assertEqual(detect_source_platform("https://www.bilibili.com/video/BV1xx"), "bilibili")
+        self.assertEqual(detect_source_platform("https://b23.tv/abc"), "bilibili")
 
     def test_rejects_unrelated_or_unsafe_urls(self):
         for url in ("file:///tmp/video.mp4", "https://example.com/video", "javascript:alert(1)"):

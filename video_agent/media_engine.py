@@ -268,22 +268,57 @@ def build_timed_audio_track(segment_paths: list[Path], start_times_ms: list[int]
                             is_cancelled: Callable[[], bool] | None = None) -> Path:
     if not segment_paths or len(segment_paths) != len(start_times_ms):
         raise MediaEngineError("Danh sách audio lồng tiếng không hợp lệ")
-    if len(segment_paths) > 100:
-        raise MediaEngineError("Video có quá nhiều cue cho mixer hiện tại. Hãy chia dự án thành các đoạn 10–15 phút.")
     destination.parent.mkdir(parents=True, exist_ok=True)
     executable = find_ffmpeg()
-    command = [executable, "-hide_banner", "-loglevel", "error", "-y"]
-    for path in segment_paths:
-        command.extend(["-i", str(path)])
-    streams = []
-    filters = []
-    for index, start_ms in enumerate(start_times_ms):
-        name = f"v{index}"
-        filters.append(f"[{index}:a]adelay={max(0, start_ms)}:all=1[{name}]")
-        streams.append(f"[{name}]")
-    filters.append(f"{''.join(streams)}amix=inputs={len(streams)}:normalize=0,apad[mix]")
-    command.extend(["-filter_complex", ";".join(filters), "-map", "[mix]", "-t", f"{duration_ms / 1000:.3f}", "-c:a", "aac", "-b:a", "160k", str(destination)])
-    return_code, error = _run_progress_job(command, duration_ms, progress_callback, is_cancelled)
+    # FFmpeg command lines with hundreds of inputs are unreliable on Windows.
+    # Mix at most 48 cue files per pass, then mix the small set of full-length tracks.
+    def mix(paths: list[Path], delays: list[int] | None, output: Path, callback) -> tuple[int, str]:
+        command = [executable, "-hide_banner", "-loglevel", "error", "-y"]
+        for path in paths:
+            command.extend(["-i", str(path)])
+        filters, streams = [], []
+        for index, start_ms in enumerate(delays or [0] * len(paths)):
+            name = f"v{index}"
+            filters.append(f"[{index}:a]adelay={max(0, start_ms)}:all=1[{name}]")
+            streams.append(f"[{name}]")
+        filters.append(f"{''.join(streams)}amix=inputs={len(streams)}:normalize=0,apad[mix]")
+        command.extend([
+            "-filter_complex", ";".join(filters), "-map", "[mix]", "-t", f"{duration_ms / 1000:.3f}",
+            "-c:a", "aac", "-b:a", "160k", str(output),
+        ])
+        return _run_progress_job(command, duration_ms, callback, is_cancelled)
+
+    group_size = 48
+    if len(segment_paths) <= group_size:
+        return_code, error = mix(segment_paths, start_times_ms, destination, progress_callback)
+    else:
+        part_directory = destination.parent / "mix-parts"
+        part_directory.mkdir(parents=True, exist_ok=True)
+        parts: list[Path] = []
+        groups = list(range(0, len(segment_paths), group_size))
+        return_code, error = 0, ""
+        for group_index, offset in enumerate(groups):
+            if is_cancelled and is_cancelled():
+                raise MediaEngineError("Tác vụ đã bị hủy")
+            part = part_directory / f"mix-{group_index:03d}.m4a"
+            part.unlink(missing_ok=True)
+            upper = min(offset + group_size, len(segment_paths))
+            progress_start = int(group_index * 80 / len(groups))
+            progress_span = max(1, int(80 / len(groups)))
+            return_code, error = mix(
+                segment_paths[offset:upper], start_times_ms[offset:upper], part,
+                lambda value, start=progress_start, span=progress_span: progress_callback and progress_callback(start + int(value * span / 100)),
+            )
+            if return_code != 0 or not part.is_file():
+                break
+            parts.append(part)
+        if return_code == 0:
+            return_code, error = mix(
+                parts, None, destination,
+                lambda value: progress_callback and progress_callback(80 + int(value * 0.2)),
+            )
+        for part in parts:
+            part.unlink(missing_ok=True)
     if return_code != 0 or not destination.is_file():
         destination.unlink(missing_ok=True)
         raise MediaEngineError(error[-3000:] or "Không thể trộn audio lồng tiếng")
@@ -320,6 +355,9 @@ def render_edited_video(
     frame: str = "Không",
     color: str = "Gốc",
     subtitle_ass: Path | None = None,
+    title_file: Path | None = None,
+    title_width: int = 360,
+    title_height: int = 90,
     old_subtitle_mode: str = "Không che phụ đề cũ",
     audio_mode: str = "Giữ âm thanh gốc",
     max_duration_seconds: int | None = None,
@@ -364,6 +402,16 @@ def render_edited_video(
     speed_factor = min(2.0, max(0.5, speed_factor))
     if speed_factor != 1.0:
         filters.append(f"setpts=PTS/{speed_factor}")
+    if title_file and title_file.is_file():
+        title_path = _ass_filter_path(title_file)
+        width = max(120, int(title_width))
+        height = max(36, int(title_height))
+        title_x = f"(w-{width})/2"
+        filters.append(f"drawbox=x={title_x}:y=24:w={width}:h={height}:color=black@0.62:t=fill")
+        filters.append(
+            f"drawtext=textfile='{title_path}':fontcolor=white:fontsize={max(18, min(64, height // 2))}:"
+            f"x=(w-text_w)/2:y=24+({height}-text_h)/2:line_spacing=4"
+        )
     if subtitle_ass and subtitle_ass.is_file():
         filters.append(f"ass='{_ass_filter_path(subtitle_ass)}'")
     executable = find_ffmpeg()

@@ -13,6 +13,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
     QApplication,
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -41,11 +42,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .models import JobRecord, MediaAsset, Project
+from .models import JobRecord, MediaAsset, Project, QueueItem
 from .downloader import (
-    DownloaderError, SourceInfo, download_video, export_douyin_cookies,
+    DownloaderError, SourceInfo, detect_source_platform, download_video, export_platform_cookies,
     inspect_source, validate_source_url,
 )
+from .douyin_discovery import (
+    DiscoveryError, DiscoverySnapshot, append_download_manifest, fetch_hot_search, search_videos,
+)
+from .bilibili_discovery import fetch_bilibili_popular, search_bilibili_videos
 from .media_engine import (
     MediaEngineError, build_timed_audio_track, burn_ass_subtitles, create_proxy, extract_audio,
     estimate_h264_size_bytes, inspect_capabilities, mux_dubbed_video, probe_media, render_edited_video,
@@ -101,13 +106,16 @@ class DownloadWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, operation: str, url: str, destination: Path | None = None,
-                 cookie_browser: str | None = None, cookie_file: str | None = None):
+                 cookie_browser: str | None = None, cookie_file: str | None = None,
+                 cookie_platform: str = "douyin", max_height: int = 1080):
         super().__init__()
         self.operation = operation
         self.url = url
         self.destination = destination
         self.cookie_browser = cookie_browser
         self.cookie_file = cookie_file
+        self.cookie_platform = cookie_platform
+        self.max_height = max_height
 
     def run(self):
         try:
@@ -117,21 +125,66 @@ class DownloadWorker(QThread):
                 ))
             elif self.operation == "export_cookies":
                 assert self.destination is not None and self.cookie_browser is not None
-                path, count = export_douyin_cookies(
-                    self.cookie_browser, self.destination, stage_callback=self.stage.emit
+                path, count = export_platform_cookies(
+                    self.cookie_browser, self.destination, self.cookie_platform, stage_callback=self.stage.emit
                 )
                 self.completed.emit(f"{path}|{count}")
             else:
                 assert self.destination is not None
                 path = download_video(
                     self.url, self.destination, self.progress.emit, self.isInterruptionRequested,
-                    self.cookie_browser, self.cookie_file, self.stage.emit,
+                    self.cookie_browser, self.cookie_file, self.stage.emit, self.max_height,
                 )
                 self.completed.emit(str(path))
         except DownloaderError as error:
             self.failed.emit(str(error))
         except Exception as error:
             self.failed.emit(f"Lỗi downloader không mong đợi: {error}")
+
+
+class DiscoveryWorker(QThread):
+    stage = Signal(str)
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, operation: str, cookie_file: str | None, output_root: Path,
+                 keyword: str = "", limit: int = 30, sort_type: int = 0, publish_time: int = 0,
+                 platform: str = "douyin"):
+        super().__init__()
+        self.operation = operation
+        self.cookie_file = cookie_file
+        self.output_root = output_root
+        self.keyword = keyword
+        self.limit = limit
+        self.sort_type = sort_type
+        self.publish_time = publish_time
+        self.platform = platform
+
+    def run(self):
+        try:
+            if self.isInterruptionRequested():
+                raise DiscoveryError("Tác vụ đã bị hủy")
+            if self.platform == "bilibili" and self.operation == "hot":
+                snapshot = fetch_bilibili_popular(self.output_root, self.limit, self.stage.emit)
+            elif self.platform == "bilibili":
+                snapshot = search_bilibili_videos(self.output_root, self.keyword, self.limit, self.stage.emit)
+            elif self.operation == "hot":
+                snapshot = fetch_hot_search(
+                    self.cookie_file, self.output_root, self.limit, self.stage.emit,
+                )
+            else:
+                snapshot = search_videos(
+                    self.cookie_file, self.output_root, self.keyword, limit=self.limit,
+                    sort_type=self.sort_type, publish_time=self.publish_time,
+                    stage_callback=self.stage.emit,
+                )
+            if self.isInterruptionRequested():
+                raise DiscoveryError("Tác vụ đã bị hủy")
+            self.completed.emit(snapshot)
+        except DiscoveryError as error:
+            self.failed.emit(str(error))
+        except Exception as error:
+            self.failed.emit(f"Lỗi khám phá Douyin không mong đợi: {error}")
 
 
 class SttWorker(QThread):
@@ -141,7 +194,7 @@ class SttWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, source: Path, audio: Path, cache: Path, duration_ms: int,
-                 model_name: str, language: str):
+                 model_name: str, language: str, segment_seconds: int = 900):
         super().__init__()
         self.source = source
         self.audio = audio
@@ -149,6 +202,7 @@ class SttWorker(QThread):
         self.duration_ms = duration_ms
         self.model_name = model_name
         self.language = language
+        self.segment_seconds = max(300, min(900, int(segment_seconds)))
 
     def run(self):
         try:
@@ -159,10 +213,11 @@ class SttWorker(QThread):
                     progress_callback=lambda value: self.progress.emit(int(value * 0.2)),
                     is_cancelled=self.isInterruptionRequested,
                 )
-            if self.duration_ms > 15 * 60 * 1000:
-                self.stage.emit("Video dài: đang chia audio thành các đoạn tối đa 15 phút")
+            if self.duration_ms > self.segment_seconds * 1000:
+                minutes = self.segment_seconds // 60
+                self.stage.emit(f"Video dài: đang chia audio thành các đoạn tối đa {minutes} phút")
                 parts = split_audio_segments(
-                    self.audio, self.cache.parent / "stt-segments", 900, self.duration_ms,
+                    self.audio, self.cache.parent / "stt-segments", self.segment_seconds, self.duration_ms,
                     progress_callback=lambda value: self.progress.emit(int(value * 0.2)),
                     is_cancelled=self.isInterruptionRequested,
                 )
@@ -289,19 +344,26 @@ class ExportWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, source: Path, output_directory: Path, cues, media_size: tuple[int, int],
-                 project_name: str, settings: dict, enabled_outputs: dict[str, bool], duration_ms: int):
+                 project_name: str, settings: dict, enabled_outputs: dict[str, bool], duration_ms: int,
+                 rights_note: str = ""):
         super().__init__()
         self.source, self.output_directory, self.cues = source, output_directory, list(cues)
         self.media_size, self.project_name, self.settings = media_size, project_name, settings
         self.enabled_outputs, self.duration_ms = enabled_outputs, duration_ms
+        self.rights_note = rights_note.strip()
 
     def run(self):
         try:
             self.output_directory.mkdir(parents=True, exist_ok=True)
             render_settings = {
                 key: self.settings[key]
-                for key in ("aspect_ratio", "speed", "frame", "color", "old_subtitle_mode", "audio_mode")
+                for key in ("aspect_ratio", "speed", "frame", "color", "old_subtitle_mode", "audio_mode", "title_width", "title_height")
             }
+            title_text = str(self.settings.get("title_text", "")).strip()
+            if title_text:
+                title_file = self.output_directory / "title.txt"
+                title_file.write_text(title_text, encoding="utf-8")
+                render_settings["title_file"] = title_file
             ass_path = None
             if self.cues:
                 self.stage.emit("Đang chuẩn bị phụ đề cho gói xuất")
@@ -345,14 +407,32 @@ class ExportWorker(QThread):
                 self.stage.emit("Đang tạo nội dung đăng bài")
                 content = self.output_directory / "publish-content.md"
                 title = self.project_name.strip() or self.source.stem
+                preset = self.settings.get("export_preset", "TikTok / Reels")
+                if "YouTube" in preset:
+                    platform_notes = f"## YouTube\n- Tiêu đề: {title}\n- Thêm nguồn, quyền sử dụng và lời kêu gọi theo dõi.\n- Hashtag: #video #shorts\n\n"
+                elif "Facebook" in preset:
+                    platform_notes = f"## Facebook\n- Caption: {title}\n- Hashtag: #video #reels\n- Kiểm tra khung hình vuông trước khi đăng.\n\n"
+                else:
+                    platform_notes = f"## TikTok / Reels\n- Caption: {title}\n- Hashtag: #video #shorts #reels\n- Kiểm tra 3 giây đầu và vùng phụ đề.\n\n"
                 content.write_text(
                     f"# {title}\n\n"
                     "## Tiêu đề đề xuất\n"
                     f"{title}\n\n"
-                    "## Mô tả\n"
+                    + platform_notes
+                    + "## Mô tả\n"
                     "Video đã được biên tập và bản địa hóa. Hãy kiểm tra bản quyền, thông tin nguồn và nội dung trước khi đăng.\n\n"
                     "## Hashtag\n#video #shorts #reels #tiktok\n\n"
                     "## Ghi chú đăng bài\n- Kiểm tra quyền sử dụng nội dung.\n- Rà soát phụ đề và âm thanh trước khi xuất bản.\n",
+                    encoding="utf-8",
+                )
+                ledger = self.output_directory / "rights-ledger.md"
+                ledger.write_text(
+                    f"# Nhật ký quyền sử dụng\n\n"
+                    f"- Dự án: {title}\n"
+                    f"- Video nguồn: {self.source.name}\n"
+                    f"- Trạng thái: người dùng đã xác nhận quyền sử dụng trong dự án.\n"
+                    f"- Ghi chú: {self.rights_note or 'Chưa cung cấp ghi chú.'}\n\n"
+                    "Tệp này là ghi chú nội bộ, không thay thế giấy phép hoặc sự cho phép của chủ sở hữu.\n",
                     encoding="utf-8",
                 )
                 results["content"] = str(content)
@@ -423,8 +503,8 @@ class ControlWheelGuard(QObject):
 
 class SubtitleOverlay(QLabel):
     """Draggable, resizable subtitle guide displayed over the video preview."""
-    def __init__(self, parent):
-        super().__init__("Phụ đề xem trước", parent)
+    def __init__(self, parent, text: str = "Phụ đề xem trước"):
+        super().__init__(text, parent)
         self._drag_offset = None
         self._resizing = False
         self.setMinimumSize(140, 42)
@@ -486,11 +566,22 @@ class MainWindow(QMainWindow):
         self.pending_cookie_file: str | None = None
         self.subtitle_pipeline_next: str | None = None
         self.subtitle_pipeline_active = False
+        self.queue_running = False
+        self.queue_active_item: QueueItem | None = None
+        self.queue_inspected_info: SourceInfo | None = None
+        self.queue_phase = ""
         self.app_settings = QSettings("Video Agent", "Video Agent Desktop")
         self.control_wheel_guard = ControlWheelGuard(self)
         QApplication.instance().installEventFilter(self.control_wheel_guard)
-        saved_cookie = self.app_settings.value("downloader/cookie_file", "", str)
-        self.cookie_file_path: str | None = saved_cookie if saved_cookie and Path(saved_cookie).is_file() else None
+        legacy_cookie = self.app_settings.value("downloader/cookie_file", "", str)
+        self.cookie_files: dict[str, str | None] = {}
+        for platform in ("douyin", "bilibili"):
+            saved_cookie = self.app_settings.value(f"downloader/{platform}_cookie_file", "", str)
+            if platform == "douyin" and not saved_cookie:
+                saved_cookie = legacy_cookie
+            self.cookie_files[platform] = saved_cookie if saved_cookie and Path(saved_cookie).is_file() else None
+        self.cookie_platform = "douyin"
+        self.cookie_file_path: str | None = self.cookie_files[self.cookie_platform]
         self.last_source_info: SourceInfo | None = None
         self.last_source_cookie_browser: str | None = None
         self.last_source_cookie_file: str | None = None
@@ -521,6 +612,7 @@ class MainWindow(QMainWindow):
 
         self._build_actions()
         self._build_ui()
+        self._performance_profile_changed(self.performance_profile.currentIndex())
         self._sync_from_project()
         QTimer.singleShot(0, self._check_media_engine)
 
@@ -655,6 +747,18 @@ class MainWindow(QMainWindow):
         url_layout.setContentsMargins(24, 24, 24, 24)
         url_layout.addWidget(self._label("Tải từ Douyin / Bilibili", "SectionTitle"))
         url_layout.addWidget(self._label("Dán liên kết công khai. Downloader adapter sẽ kiểm tra nguồn trước khi tải.", "Muted"))
+        self.source_platform = QComboBox()
+        self.source_platform.addItem("Tự động nhận diện", None)
+        self.source_platform.addItem("Douyin", "douyin")
+        self.source_platform.addItem("Bilibili", "bilibili")
+        self.source_platform.currentIndexChanged.connect(self._source_platform_changed)
+        url_layout.addWidget(self.source_platform)
+        self.source_quality = QComboBox()
+        self.source_quality.addItem("Chất lượng tốt nhất đến 1080p", 1080)
+        self.source_quality.addItem("Tiết kiệm dung lượng · đến 720p", 720)
+        self.source_quality.addItem("Nhanh hơn · đến 480p", 480)
+        self.source_quality.setToolTip("Nguồn không có đúng chất lượng sẽ tự dùng định dạng phù hợp nhất thấp hơn.")
+        url_layout.addWidget(self.source_quality)
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText("https://www.douyin.com/video/…")
         url_layout.addWidget(self.url_input)
@@ -718,6 +822,99 @@ class MainWindow(QMainWindow):
         choices.addWidget(url_card, 1)
         layout.addLayout(choices)
 
+        self.discovery_card = self._card()
+        discovery_layout = QVBoxLayout(self.discovery_card)
+        discovery_layout.setContentsMargins(14, 12, 14, 12)
+        discovery_layout.setSpacing(7)
+        discovery_header = QHBoxLayout()
+        self.discovery_title = self._label("Khám phá Douyin", "SectionTitle")
+        self.discovery_hint = self._label("Hot search là từ khóa thịnh hành; chọn từ khóa để tìm video.", "Muted")
+        discovery_header.addWidget(self.discovery_title)
+        discovery_header.addWidget(self.discovery_hint)
+        discovery_header.addStretch()
+        self.discovery_hot_button = QPushButton("Lấy hot search")
+        self.discovery_hot_button.setObjectName("Secondary")
+        self.discovery_hot_button.clicked.connect(self.start_hot_discovery)
+        discovery_header.addWidget(self.discovery_hot_button)
+        discovery_layout.addLayout(discovery_header)
+        discovery_controls = QHBoxLayout()
+        self.discovery_query = QLineEdit()
+        self.discovery_query.setPlaceholderText("Từ khóa Douyin, ví dụ: mèo, phim ngắn…")
+        self.discovery_query.returnPressed.connect(self.start_search_discovery)
+        self.discovery_sort = QComboBox()
+        self.discovery_sort.addItem("Tổng hợp", 0)
+        self.discovery_sort.addItem("Nhiều lượt thích", 1)
+        self.discovery_sort.addItem("Mới nhất", 2)
+        self.discovery_period = QComboBox()
+        self.discovery_period.addItem("Mọi thời điểm", 0)
+        self.discovery_period.addItem("24 giờ", 1)
+        self.discovery_period.addItem("7 ngày", 7)
+        self.discovery_period.addItem("6 tháng", 182)
+        self.discovery_limit = QSpinBox()
+        self.discovery_limit.setRange(5, 50)
+        self.discovery_limit.setValue(20)
+        self.discovery_limit.setPrefix("Tối đa ")
+        self.discovery_search_button = QPushButton("Tìm video")
+        self.discovery_search_button.setObjectName("Primary")
+        self.discovery_search_button.clicked.connect(self.start_search_discovery)
+        discovery_controls.addWidget(self.discovery_query, 3)
+        discovery_controls.addWidget(self.discovery_sort)
+        discovery_controls.addWidget(self.discovery_period)
+        discovery_controls.addWidget(self.discovery_limit)
+        discovery_controls.addWidget(self.discovery_search_button)
+        discovery_layout.addLayout(discovery_controls)
+        self.discovery_table = QTableWidget(0, 5)
+        self.discovery_table.setHorizontalHeaderLabels(["Tiêu đề / từ khóa", "Tác giả", "Lượt thích / độ nóng", "Đăng lúc", "Liên kết"])
+        self.discovery_table.horizontalHeader().setStretchLastSection(True)
+        self.discovery_table.verticalHeader().setVisible(False)
+        self.discovery_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.discovery_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.discovery_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.discovery_table.setMaximumHeight(185)
+        self.discovery_table.cellDoubleClicked.connect(self.use_selected_discovery_item)
+        discovery_layout.addWidget(self.discovery_table)
+        discovery_footer = QHBoxLayout()
+        self.discovery_status = self._label("Cần cookies.txt Douyin đang còn hiệu lực để khám phá.", "Muted")
+        self.discovery_use_button = QPushButton("Dùng kết quả đã chọn")
+        self.discovery_use_button.setObjectName("Secondary")
+        self.discovery_use_button.clicked.connect(self.use_selected_discovery_item)
+        discovery_footer.addWidget(self.discovery_status, 1)
+        discovery_footer.addWidget(self.discovery_use_button)
+        discovery_layout.addLayout(discovery_footer)
+        self.discovery_items = []
+        layout.addWidget(self.discovery_card)
+
+        queue_card = self._card()
+        queue_layout = QVBoxLayout(queue_card)
+        queue_layout.setContentsMargins(14, 10, 14, 10)
+        queue_header = QHBoxLayout()
+        queue_header.addWidget(self._label("Hàng đợi tải nguồn", "SectionTitle"))
+        self.queue_status = self._label("Video trong hàng đợi chỉ được tải, không thay video đang biên tập.", "Muted")
+        queue_header.addWidget(self.queue_status, 1)
+        enqueue = QPushButton("+ Thêm URL hiện tại")
+        enqueue.setObjectName("Secondary")
+        enqueue.clicked.connect(self.enqueue_source_url)
+        start_queue = QPushButton("Chạy hàng đợi")
+        start_queue.setObjectName("Primary")
+        start_queue.clicked.connect(self.start_download_queue)
+        remove_queue = QPushButton("Bỏ mục chọn")
+        remove_queue.setObjectName("Secondary")
+        remove_queue.clicked.connect(self.remove_selected_queue_item)
+        queue_header.addWidget(enqueue)
+        queue_header.addWidget(start_queue)
+        queue_header.addWidget(remove_queue)
+        queue_layout.addLayout(queue_header)
+        self.queue_table = QTableWidget(0, 4)
+        self.queue_table.setHorizontalHeaderLabels(["Nguồn", "Nền tảng", "Trạng thái", "Kết quả"])
+        self.queue_table.horizontalHeader().setStretchLastSection(True)
+        self.queue_table.verticalHeader().setVisible(False)
+        self.queue_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.queue_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.queue_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.queue_table.setMaximumHeight(150)
+        queue_layout.addWidget(self.queue_table)
+        layout.addWidget(queue_card)
+
         self.media_card = self._card()
         media_layout = QVBoxLayout(self.media_card)
         media_layout.setContentsMargins(20, 18, 20, 18)
@@ -755,6 +952,10 @@ class MainWindow(QMainWindow):
         self.rights = QCheckBox("Tôi xác nhận có quyền tải, chỉnh sửa và xuất bản nội dung này")
         self.rights.toggled.connect(self._rights_changed)
         media_layout.addWidget(self.rights)
+        self.rights_note = QLineEdit()
+        self.rights_note.setPlaceholderText("Ghi chú quyền sử dụng / nguồn được cấp phép (tùy chọn)")
+        self.rights_note.setToolTip("Lưu cùng dự án để đối chiếu khi xuất bản.")
+        media_layout.addWidget(self.rights_note)
         self.media_card.hide()
         layout.addWidget(self.media_card)
         layout.addStretch()
@@ -780,6 +981,12 @@ class MainWindow(QMainWindow):
         stage_layout.addWidget(self.video_widget)
         self.subtitle_overlay = SubtitleOverlay(self.preview_stage)
         self.subtitle_overlay.move(40, 120)
+        self.title_overlay = SubtitleOverlay(self.preview_stage, "Tiêu đề video")
+        self.title_overlay.setStyleSheet(
+            "background: rgba(10, 20, 40, 210); color: white; border: 2px solid #f0b84a; "
+            "border-radius: 5px; font-size: 20px; font-weight: 700; padding: 4px;"
+        )
+        self.title_overlay.move(40, 20)
         layout.addWidget(self.preview_stage, 1)
         controls = QHBoxLayout()
         play = QPushButton("▶  Phát / Dừng")
@@ -856,12 +1063,23 @@ class MainWindow(QMainWindow):
         self.speech_source = QComboBox(); self.speech_source.addItems(["Tự động: ưu tiên subtitle có sẵn", "Nhận dạng từ audio", "Import SRT/VTT/ASS"])
         self.source_language = QComboBox(); self.source_language.addItems(["Tự động nhận diện", "Tiếng Trung", "Tiếng Việt", "Tiếng Anh"])
         self.stt_model = QComboBox(); self.stt_model.addItem("Small · cân bằng (đã cài)", "small")
+        self.performance_profile = QComboBox()
+        self.performance_profile.addItem("Máy yếu · 8 GB RAM (khuyến nghị)", "weak")
+        self.performance_profile.addItem("Cân bằng", "balanced")
+        self.performance_profile.addItem("Chất lượng", "quality")
+        self.performance_profile.currentIndexChanged.connect(self._performance_profile_changed)
         self.speech_advanced = QWidget()
         speech_advanced_form = QVBoxLayout(self.speech_advanced)
         speech_advanced_form.setContentsMargins(0, 0, 0, 0)
         speech_advanced_form.setSpacing(6)
-        for label, widget in (("Cách lấy lời thoại", self.speech_source), ("Ngôn ngữ nguồn", self.source_language), ("Model STT local", self.stt_model)):
+        for label, widget in (("Cách lấy lời thoại", self.speech_source), ("Ngôn ngữ nguồn", self.source_language), ("Model STT local", self.stt_model), ("Cấu hình máy", self.performance_profile)):
             speech_advanced_form.addWidget(self._label(label, "Muted")); speech_advanced_form.addWidget(widget)
+        self.model_status = self._label("STT: faster-whisper small · CPU int8 · Offline", "Muted")
+        speech_advanced_form.addWidget(self.model_status)
+        model_manager = QPushButton("Trạng thái model")
+        model_manager.setObjectName("Secondary")
+        model_manager.clicked.connect(self.show_model_status)
+        speech_advanced_form.addWidget(model_manager)
         form.addWidget(self.speech_advanced)
         self.subtitles_enabled = QCheckBox(); self.subtitles_enabled.setChecked(True); self.subtitles_enabled.hide()
         self.subtitle_style = QComboBox(); self.subtitle_style.addItems(["Trắng viền đen", "Vàng nổi bật", "Nền đen mờ", "Song ngữ", "Tùy chỉnh"])
@@ -928,7 +1146,20 @@ class MainWindow(QMainWindow):
         form.insertWidget(2, self._label("Tốc độ", "Muted"))
         self.edit_old_subtitle_mode = QComboBox(); self.edit_old_subtitle_mode.addItems(["Không che phụ đề cũ", "Mask nền", "Làm mờ"])
         self.edit_audio_mode = QComboBox(); self.edit_audio_mode.addItems(["Giữ âm thanh gốc", "Xóa âm thanh"])
-        form.addWidget(self._label("Âm thanh", "Muted")); form.addWidget(self.edit_audio_mode); form.addStretch()
+        form.addWidget(self._label("Âm thanh", "Muted")); form.addWidget(self.edit_audio_mode)
+
+        self.title_text = QLineEdit()
+        self.title_text.setPlaceholderText("Tiêu đề hiển thị trên video (để trống để tắt)")
+        self.title_width = QSpinBox(); self.title_width.setRange(120, 3840); self.title_width.setValue(360); self.title_width.setSuffix(" px")
+        self.title_height = QSpinBox(); self.title_height.setRange(36, 2160); self.title_height.setValue(90); self.title_height.setSuffix(" px")
+        self.title_text.textChanged.connect(self._update_title_overlay)
+        self.title_width.valueChanged.connect(self._update_title_overlay)
+        self.title_height.valueChanged.connect(self._update_title_overlay)
+        form.addWidget(self._label("Tiêu đề trên video", "Muted")); form.addWidget(self.title_text)
+        form.addWidget(self._label("Khung tiêu đề (rộng / cao)", "Muted"))
+        title_size = QHBoxLayout(); title_size.addWidget(self.title_width); title_size.addWidget(self.title_height)
+        form.addLayout(title_size)
+        form.addStretch()
 
         export, form = self._tool_tab()
         self.export_output_checks = {}
@@ -936,6 +1167,12 @@ class MainWindow(QMainWindow):
             check = QCheckBox(label); check.setChecked(True); self.export_output_checks[key] = check; form.addWidget(check)
         self.short_duration = QSpinBox(); self.short_duration.setRange(50, 300); self.short_duration.setValue(90); self.short_duration.setSuffix(" giây")
         self.short_ratio = QComboBox(); self.short_ratio.addItems(["9:16", "1:1", "16:9"])
+        self.export_preset = QComboBox()
+        self.export_preset.addItem("TikTok / Reels · 9:16", "reels")
+        self.export_preset.addItem("YouTube · 16:9", "youtube")
+        self.export_preset.addItem("Facebook feed · 1:1", "facebook")
+        self.export_preset.currentIndexChanged.connect(self._apply_export_preset)
+        form.addWidget(self._label("Preset xuất", "Muted")); form.addWidget(self.export_preset)
         form.addWidget(self._label("Độ dài video ngắn", "Muted")); form.addWidget(self.short_duration); form.addWidget(self._label("Tỷ lệ video ngắn", "Muted")); form.addWidget(self.short_ratio)
         self.quality_items = self._label("Chạy Quality Gate trước khi xuất.", "Muted"); form.addWidget(self.quality_items)
         quality = QPushButton("Chạy Quality Gate"); quality.setObjectName("Secondary"); quality.clicked.connect(self.run_quality_gate); form.addWidget(quality)
@@ -1353,6 +1590,275 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Đã liên kết video local · Tệp gốc không bị thay đổi", 7000)
         QTimer.singleShot(0, lambda: self.select_step(1))
 
+    def _start_discovery(self, operation: str):
+        platform = self.source_platform.currentData() or "douyin"
+        if platform == "douyin":
+            self._set_cookie_platform("douyin")
+        if self.active_worker and self.active_worker.isRunning():
+            QMessageBox.information(self, "Đang có tác vụ", "Hãy chờ hoặc hủy tác vụ hiện tại trước.")
+            return
+        if platform == "douyin" and (not self.cookie_file_path or not Path(self.cookie_file_path).is_file()):
+            self.show_cookie_controls()
+            QMessageBox.information(
+                self, "Cần cookie Douyin",
+                "Khám phá Douyin cần cookies.txt đang còn hiệu lực. Cookie chỉ dùng cho phiên này và không lưu trong project.",
+            )
+            return
+        keyword = self.discovery_query.text().strip()
+        if operation == "search" and not keyword:
+            QMessageBox.information(self, "Thiếu từ khóa", "Hãy nhập từ khóa trước khi tìm video.")
+            return
+        label = f"Lấy danh sách thịnh hành {platform.title()}" if operation == "hot" else f"Tìm {platform.title()}: {keyword}"
+        job = JobRecord(kind="discovery", label=label, status="running")
+        self.project.jobs.append(job)
+        self.active_job = job
+        worker = DiscoveryWorker(
+            operation, self.cookie_file_path, self._artifact_directory(), keyword,
+            self.discovery_limit.value(), int(self.discovery_sort.currentData() or 0),
+            int(self.discovery_period.currentData() or 0), platform,
+        )
+        self.active_worker = worker
+        worker.stage.connect(self._job_stage_changed)
+        worker.completed.connect(self._discovery_completed)
+        worker.failed.connect(self._job_failed)
+        worker.finished.connect(self._worker_finished)
+        self.discovery_hot_button.setEnabled(False)
+        self.discovery_search_button.setEnabled(False)
+        self._begin_job_display(label, "Đang chuẩn bị truy vấn dữ liệu công khai", determinate=False)
+        self.cancel_job_button.setEnabled(True)
+        self.cancel_job_button.show()
+        worker.start()
+
+    def start_hot_discovery(self):
+        self._start_discovery("hot")
+
+    def start_search_discovery(self):
+        self._start_discovery("search")
+
+    def _discovery_completed(self, snapshot: DiscoverySnapshot):
+        self.discovery_items = snapshot.items
+        self.discovery_table.setRowCount(len(snapshot.items))
+        for row, item in enumerate(snapshot.items):
+            values = [
+                item.title, item.author, f"{item.likes:,}" if item.likes else item.hot_value,
+                item.published_at, item.url,
+            ]
+            for column, value in enumerate(values):
+                cell = QTableWidgetItem(value)
+                cell.setToolTip(value)
+                self.discovery_table.setItem(row, column, cell)
+        if self.active_job:
+            self.active_job.status = "completed"
+            self.active_job.progress = 100
+            self.active_job.output_path = str(snapshot.path)
+        kind_text = "thịnh hành" if snapshot.kind == "hot_board" else "video"
+        self.discovery_status.setText(f"Đã lưu {len(snapshot.items)} {kind_text} · {snapshot.path.name}")
+        self.job_label.setText(f"✓ {self.active_job.label if self.active_job else 'Khám phá nguồn'} hoàn tất")
+        self._end_job_display("success", f"Đã lưu snapshot JSONL: {snapshot.path.name}")
+        self.cancel_job_button.hide()
+        self.discovery_hot_button.setEnabled(True)
+        self.discovery_search_button.setEnabled(True)
+
+    def use_selected_discovery_item(self, *_args):
+        row = self.discovery_table.currentRow()
+        if row < 0 or row >= len(self.discovery_items):
+            QMessageBox.information(self, "Chưa chọn kết quả", "Hãy chọn một dòng trong danh sách trước.")
+            return
+        item = self.discovery_items[row]
+        if item.kind == "hot":
+            self.discovery_query.setText(item.title)
+            self.discovery_status.setText(f"Đã chọn từ khóa “{item.title}”. Đang tìm video liên quan…")
+            self.start_search_discovery()
+            return
+        if not item.url:
+            QMessageBox.information(self, "Không có liên kết", "Kết quả này không có liên kết video công khai để tải.")
+            return
+        self.url_input.setText(item.url)
+        self.discovery_status.setText("Đã chuyển video được chọn sang ô tải. Nhấn “Kiểm tra & tải video” để tiếp tục.")
+
+    def _refresh_queue_table(self):
+        if not hasattr(self, "queue_table"):
+            return
+        self.queue_table.setRowCount(len(self.project.queue_items))
+        for row, item in enumerate(self.project.queue_items):
+            title = item.title or item.url
+            status = item.status
+            if item.status == "running":
+                status = f"Đang chạy · {item.progress}%"
+            elif item.error:
+                status = f"{item.status} · {item.error[:80]}"
+            result = Path(item.output_path).name if item.output_path else ""
+            for column, value in enumerate((title, item.platform.title(), status, result)):
+                cell = QTableWidgetItem(value)
+                cell.setToolTip(item.url if column == 0 else value)
+                self.queue_table.setItem(row, column, cell)
+        pending = sum(item.status in {"pending", "paused"} for item in self.project.queue_items)
+        complete = sum(item.status == "completed" for item in self.project.queue_items)
+        self.queue_status.setText(f"{pending} chờ · {complete} hoàn tất · tải tuần tự để tiết kiệm RAM")
+
+    def enqueue_source_url(self):
+        url = self.url_input.text().strip()
+        try:
+            normalized = validate_source_url(url)
+            platform = detect_source_platform(normalized)
+        except DownloaderError as error:
+            QMessageBox.warning(self, "Không thể thêm vào hàng đợi", str(error))
+            return
+        if any(item.url == normalized and item.status in {"pending", "running", "paused"} for item in self.project.queue_items):
+            QMessageBox.information(self, "Đã có trong hàng đợi", "Liên kết này đang chờ hoặc đang tải.")
+            return
+        self.project.queue_items.append(QueueItem(url=normalized, platform=platform))
+        self._refresh_queue_table()
+        self.autosave()
+
+    def remove_selected_queue_item(self):
+        row = self.queue_table.currentRow()
+        if row < 0 or row >= len(self.project.queue_items):
+            QMessageBox.information(self, "Chưa chọn mục", "Hãy chọn một mục trong hàng đợi.")
+            return
+        item = self.project.queue_items[row]
+        if item is self.queue_active_item:
+            QMessageBox.information(self, "Đang tải", "Không thể bỏ mục đang hoạt động. Hãy hủy tác vụ trước.")
+            return
+        self.project.queue_items.pop(row)
+        self._refresh_queue_table()
+        self.autosave()
+
+    def start_download_queue(self):
+        if self.active_worker and self.active_worker.isRunning():
+            QMessageBox.information(self, "Đang có tác vụ", "Hãy chờ hoặc hủy tác vụ hiện tại trước.")
+            return
+        if not any(item.status in {"pending", "paused"} for item in self.project.queue_items):
+            QMessageBox.information(self, "Hàng đợi trống", "Thêm ít nhất một URL trước khi chạy.")
+            return
+        self.queue_running = True
+        self._start_next_queue_item()
+
+    def _start_next_queue_item(self):
+        if not self.queue_running or (self.active_worker and self.active_worker.isRunning()):
+            return
+        item = next((entry for entry in self.project.queue_items if entry.status in {"pending", "paused"}), None)
+        if item is None:
+            self.queue_running = False
+            self.queue_active_item = None
+            self.queue_phase = ""
+            self._refresh_queue_table()
+            self.statusBar().showMessage("Hàng đợi tải nguồn đã hoàn tất", 7000)
+            return
+        cookie_file = self.cookie_files.get(item.platform)
+        if item.platform == "douyin" and not cookie_file:
+            item.status = "paused"
+            item.error = "Cần cookies.txt Douyin trước khi tải"
+            self.queue_running = False
+            self._refresh_queue_table()
+            QMessageBox.information(self, "Hàng đợi tạm dừng", "Một mục Douyin cần cookies.txt. Hãy cung cấp cookie rồi chạy lại hàng đợi.")
+            return
+        self.queue_active_item = item
+        self.queue_inspected_info = None
+        self.queue_phase = "inspect"
+        item.status, item.progress, item.error = "running", 0, ""
+        job = JobRecord(kind="queue_download", label="Hàng đợi: kiểm tra nguồn", status="running")
+        self.project.jobs.append(job)
+        self.active_job = job
+        worker = DownloadWorker("inspect", item.url, cookie_file=cookie_file)
+        self.active_worker = worker
+        worker.inspected.connect(self._queue_inspected)
+        worker.stage.connect(self._job_stage_changed)
+        worker.failed.connect(self._queue_failed)
+        worker.finished.connect(self._queue_worker_finished)
+        self._refresh_queue_table()
+        self._begin_job_display("Hàng đợi tải nguồn", f"Đang kiểm tra {item.platform.title()}", determinate=False)
+        self.cancel_job_button.setEnabled(True)
+        self.cancel_job_button.show()
+        worker.start()
+
+    def _queue_inspected(self, info: SourceInfo):
+        self.queue_inspected_info = info
+        if self.queue_active_item:
+            self.queue_active_item.title = info.title
+            self._refresh_queue_table()
+        self._job_stage_changed("Metadata hợp lệ · chuẩn bị tải video")
+
+    def _queue_start_download(self):
+        item, info = self.queue_active_item, self.queue_inspected_info
+        if not item or not info:
+            self._queue_failed("Không nhận được metadata nguồn")
+            self._start_next_queue_item()
+            return
+        self.queue_phase = "download"
+        destination = self._artifact_directory() / "queue" / item.id
+        worker = DownloadWorker(
+            "download", info.url, destination, cookie_file=self.cookie_files.get(item.platform),
+            max_height=int(self.source_quality.currentData() or 1080),
+        )
+        self.active_worker = worker
+        worker.progress.connect(self._queue_progress)
+        worker.stage.connect(self._job_stage_changed)
+        worker.completed.connect(self._queue_download_completed)
+        worker.failed.connect(self._queue_failed)
+        worker.finished.connect(self._queue_worker_finished)
+        self._begin_job_display("Hàng đợi tải nguồn", f"Đang tải: {info.title}", determinate=True)
+        worker.start()
+
+    def _queue_progress(self, value: int):
+        self._job_progress_changed(value)
+        if self.queue_active_item:
+            self.queue_active_item.progress = value
+            self._refresh_queue_table()
+
+    def _queue_download_completed(self, output_path: str):
+        item, info = self.queue_active_item, self.queue_inspected_info
+        if not item or not info:
+            return
+        try:
+            probe_media(Path(output_path))
+        except MediaEngineError as error:
+            self._queue_failed(str(error))
+            return
+        item.status, item.progress, item.output_path = "completed", 100, output_path
+        if self.active_job:
+            self.active_job.status, self.active_job.progress, self.active_job.output_path = "completed", 100, output_path
+        try:
+            append_download_manifest(self._artifact_directory(), url=info.url, title=info.title, uploader=info.uploader, media_path=Path(output_path))
+        except OSError:
+            pass
+        self._end_job_display("success", f"Đã tải: {Path(output_path).name}")
+        self.cancel_job_button.hide()
+        self._refresh_queue_table()
+        self.autosave()
+
+    def _queue_failed(self, error: str):
+        item = self.queue_active_item
+        if item:
+            item.status = "cancelled" if "hủy" in error.lower() else "failed"
+            item.error = error
+        if self.active_job:
+            self.active_job.status = "cancelled" if "hủy" in error.lower() else "failed"
+            self.active_job.error = error
+        if "hủy" in error.lower():
+            self.queue_running = False
+        self._end_job_display("cancelled" if "hủy" in error.lower() else "failed", error)
+        self.cancel_job_button.hide()
+        self._refresh_queue_table()
+        self.autosave()
+
+    def _queue_worker_finished(self):
+        worker = self.sender()
+        if worker is not self.active_worker:
+            return
+        phase = self.queue_phase
+        self.active_worker = None
+        if phase == "inspect" and self.queue_active_item and self.queue_active_item.status == "running" and self.queue_inspected_info:
+            QTimer.singleShot(0, self._queue_start_download)
+            return
+        self.active_job = None
+        self.queue_active_item = None
+        self.queue_inspected_info = None
+        self.queue_phase = ""
+        self._refresh_queue_table()
+        if self.queue_running:
+            QTimer.singleShot(0, self._start_next_queue_item)
+
     def check_url(self):
         url = self.url_input.text().strip()
         if not url:
@@ -1363,7 +1869,16 @@ class MainWindow(QMainWindow):
         except DownloaderError as error:
             QMessageBox.warning(self, "Nguồn chưa hỗ trợ", str(error))
             return
-        if "douyin.com" in normalized_url and not self.cookie_file_path and not self.cookie_browser.currentData():
+        platform = detect_source_platform(normalized_url)
+        selected_platform = self.source_platform.currentData()
+        if selected_platform and selected_platform != platform:
+            QMessageBox.warning(
+                self, "Sai nền tảng",
+                f"Bạn đã chọn {selected_platform.title()} nhưng liên kết thuộc {platform.title()}. Hãy chọn Tự động hoặc đúng nền tảng.",
+            )
+            return
+        self._set_cookie_platform(platform)
+        if platform == "douyin" and not self.cookie_file_path and not self.cookie_browser.currentData():
             self.show_cookie_controls()
             QMessageBox.information(
                 self, "Cần cookie Douyin", "Hãy chọn cookies.txt hoặc tạo cookie từ trình duyệt một lần."
@@ -1401,9 +1916,22 @@ class MainWindow(QMainWindow):
         self.job_stage_label.setText("Metadata hợp lệ · đang chuyển sang tải video")
         self.project.rights_confirmed = True
         self.project.name = info.title
+        self.source_info_title.setText(info.title)
+        duration = f"{info.duration_seconds // 60}:{info.duration_seconds % 60:02d}" if info.duration_seconds else "không rõ thời lượng"
+        self.source_info_details.setText(
+            f"{info.platform.title()} · {info.uploader} · {duration} · {info.extractor}"
+        )
+        self.source_info_card.show()
+        self.last_source_info = info
+        self.last_source_cookie_browser = self.cookie_browser.currentData()
+        self.last_source_cookie_file = self.cookie_file_path
         self.pending_download_info = info
-        self.pending_cookie_browser = self.cookie_browser.currentData()
-        self.pending_cookie_file = self.cookie_file_path
+        self.pending_cookie_browser = self.last_source_cookie_browser
+        self.pending_cookie_file = self.last_source_cookie_file
+        self.source_check_button.setText("Đang tải video…")
+        self.source_check_button.setEnabled(False)
+        self.source_download_button.setEnabled(False)
+        # _worker_finished starts the download after the inspection thread releases.
 
     def confirm_source_download(self):
         info = self.last_source_info
@@ -1428,7 +1956,10 @@ class MainWindow(QMainWindow):
         job = JobRecord(kind="download", label="Tải video nguồn", status="running")
         self.project.jobs.append(job)
         self.active_job = job
-        worker = DownloadWorker("download", info.url, destination, cookie_browser, cookie_file)
+        worker = DownloadWorker(
+            "download", info.url, destination, cookie_browser, cookie_file,
+            max_height=int(self.source_quality.currentData() or 1080),
+        )
         self.active_worker = worker
         worker.progress.connect(self._job_progress_changed)
         worker.stage.connect(self._job_stage_changed)
@@ -1461,6 +1992,14 @@ class MainWindow(QMainWindow):
         )
         self.project.completed_steps = ["Nguồn"]
         self.project.rights_confirmed = True
+        try:
+            append_download_manifest(
+                self._artifact_directory(), url=info.url, title=info.title,
+                uploader=info.uploader, media_path=source,
+            )
+        except OSError:
+            # The downloaded media remains usable even if the optional history file cannot be updated.
+            pass
         self.current_media_path = str(source)
         self.player.setSource(QUrl.fromLocalFile(str(source)))
         self.job_label.setText("✓ Tải và kiểm tra video hoàn tất")
@@ -1468,6 +2007,7 @@ class MainWindow(QMainWindow):
         self.job_progress.setValue(100)
         self.cancel_job_button.hide()
         self.source_download_button.setEnabled(True)
+        self.source_check_button.setText("Kiểm tra & tải video")
         self.source_info_card.hide()
         self._sync_from_project()
         self.autosave()
@@ -1479,6 +2019,28 @@ class MainWindow(QMainWindow):
         self.project_name_label.setText(compact_name)
         self.project_name_label.setToolTip(full_name)
         self.rights.setChecked(self.project.rights_confirmed)
+        settings = self.project.settings
+        self.source_language.setCurrentText(settings.source_language)
+        self.target_language.setCurrentText(settings.target_language)
+        self.processing_mode.setCurrentText(settings.processing_mode)
+        self.subtitles_enabled.setChecked(settings.subtitles_enabled)
+        self.dubbing_enabled.setChecked(settings.dubbing_enabled)
+        self.subtitle_position.setCurrentText(settings.subtitle_position)
+        self.subtitle_style.setCurrentText(settings.subtitle_style)
+        self.short_duration.setValue(settings.short_duration_seconds)
+        self.short_ratio.setCurrentText(settings.short_aspect_ratio)
+        profile_index = self.performance_profile.findData(settings.performance_profile)
+        if profile_index >= 0:
+            self.performance_profile.setCurrentIndex(profile_index)
+        self.stt_segment_seconds = settings.stt_segment_seconds or getattr(self, "stt_segment_seconds", 600)
+        preset_index = self.export_preset.findText(settings.export_preset)
+        if preset_index >= 0:
+            self.export_preset.setCurrentIndex(preset_index)
+        self.rights_note.setText(settings.rights_note)
+        self.title_text.setText(settings.title_text)
+        self.title_width.setValue(settings.title_width)
+        self.title_height.setValue(settings.title_height)
+        self._update_title_overlay()
         asset = self.project.asset
         if asset.path:
             self.media_card.show()
@@ -1495,6 +2057,7 @@ class MainWindow(QMainWindow):
             ])
         else:
             self.media_card.hide()
+        self._refresh_queue_table()
         self._refresh_subtitle_table()
         self._refresh_translation_table()
 
@@ -1563,6 +2126,21 @@ class MainWindow(QMainWindow):
             self.subtitle_overlay.move(x, y)
             self.subtitle_overlay.raise_()
 
+    def _update_title_overlay(self, *_args):
+        if not hasattr(self, "title_overlay") or not hasattr(self, "title_text"):
+            return
+        text = self.title_text.text().strip()
+        self.title_overlay.setVisible(bool(text))
+        if not text:
+            return
+        self.title_overlay.setText(text)
+        self.title_overlay.resize(self.title_width.value(), self.title_height.value())
+        parent = self.title_overlay.parentWidget()
+        if parent:
+            x = max(0, (parent.width() - self.title_overlay.width()) // 2)
+            self.title_overlay.move(x, 18)
+        self.title_overlay.raise_()
+
     def _check_media_engine(self):
         try:
             capabilities = inspect_capabilities()
@@ -1579,6 +2157,55 @@ class MainWindow(QMainWindow):
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def _performance_profile_changed(self, _index: int):
+        """Keep the default local transcription settings safe for modest hardware."""
+        profile = self.performance_profile.currentData() if hasattr(self, "performance_profile") else "weak"
+        profiles = {
+            "weak": (600, "STT: faster-whisper small · CPU int8 · chia tối đa 10 phút"),
+            "balanced": (900, "STT: faster-whisper small · CPU int8 · chia tối đa 15 phút"),
+            "quality": (900, "STT: faster-whisper small · CPU int8 · ưu tiên chất lượng"),
+        }
+        seconds, status = profiles.get(profile, profiles["weak"])
+        self.stt_segment_seconds = seconds
+        if hasattr(self, "model_status"):
+            self.model_status.setText(status)
+        if profile == "weak" and hasattr(self, "processing_mode"):
+            self.processing_mode.setCurrentText("Offline")
+
+    def _apply_export_preset(self, _index: int):
+        if not hasattr(self, "export_preset"):
+            return
+        presets = {
+            "reels": ("9:16", 90),
+            "youtube": ("16:9", 180),
+            "facebook": ("1:1", 90),
+        }
+        ratio, duration = presets.get(self.export_preset.currentData(), presets["reels"])
+        self.short_ratio.setCurrentText(ratio)
+        self.short_duration.setValue(duration)
+        self.statusBar().showMessage(f"Đã áp dụng preset xuất {self.export_preset.currentText()}", 3000)
+
+    def show_model_status(self):
+        """A local-only model overview; no model is downloaded without user action."""
+        piper_state = "sẵn sàng" if vietnamese_piper_model() else "chưa thấy model Piper tiếng Việt"
+        try:
+            sapi_count = len(list_sapi_voices())
+        except TtsError:
+            sapi_count = 0
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Trạng thái model local")
+        dialog.setMinimumWidth(420)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Phiên âm mặc định: faster-whisper Small · CPU int8 · Offline"))
+        layout.addWidget(QLabel(f"Lồng tiếng: Piper tiếng Việt {piper_state}; Windows Speech: {sapi_count} giọng"))
+        note = QLabel("Ứng dụng chỉ dùng engine local đã chọn. Model không được tự tải và không dùng quota AI.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        close_button = QPushButton("Đóng")
+        close_button.clicked.connect(dialog.accept)
+        layout.addWidget(close_button)
+        dialog.exec()
+
     def start_subtitle_pipeline(self):
         if not self.project.asset.path:
             QMessageBox.information(self, "Chưa có video", "Hãy import hoặc tải video trước khi tạo phụ đề.")
@@ -1588,6 +2215,12 @@ class MainWindow(QMainWindow):
             return
         self.subtitle_pipeline_active = True
         self.subtitle_pipeline_next = None
+        self.statusBar().showMessage("Sẽ tạo lời thoại, bản dịch, lồng tiếng và video có phụ đề theo thứ tự", 7000)
+        if self.project.subtitle_cues:
+            self.subtitle_pipeline_next = "translation"
+            self._job_stage_changed("Đã có SRT/lời thoại · ưu tiên dịch trực tiếp, không chạy STT lại")
+            QTimer.singleShot(0, self._run_next_subtitle_pipeline_step)
+            return
         self.start_stt_job()
 
     def _run_next_subtitle_pipeline_step(self):
@@ -1635,6 +2268,7 @@ class MainWindow(QMainWindow):
         worker = SttWorker(
             Path(self.project.asset.path), audio_path, cache_path,
             self.project.asset.duration_ms, model_name, self.source_language.currentText(),
+            self.stt_segment_seconds,
         )
         self.active_worker = worker
         worker.progress.connect(self._job_progress_changed)
@@ -1708,6 +2342,16 @@ class MainWindow(QMainWindow):
         if self.active_job:
             self.active_job.status = "completed"
             self.active_job.progress = 100
+        translated_srt = self._artifact_directory() / "translation" / (
+            "subtitles-vi.srt" if target == "Tiếng Việt" else "subtitles-en.srt"
+        )
+        try:
+            translated_srt.parent.mkdir(parents=True, exist_ok=True)
+            translated_srt.write_text(
+                serialize_srt([cue for cue in cues if cue.text.strip()]), encoding="utf-8-sig"
+            )
+        except OSError:
+            translated_srt = None
         self._refresh_translation_table()
         self.job_label.setText(f"✓ Dịch hoàn tất · {len(cues)} cue")
         if self.subtitle_pipeline_active:
@@ -1715,7 +2359,10 @@ class MainWindow(QMainWindow):
             self._job_stage_changed("Đã dịch xong · chuẩn bị tạo lồng tiếng")
             self.autosave()
             return
-        self._end_job_display("success", f"Bộ nhớ dịch: {hits} hit · dịch mới: {translated} cue")
+        detail = f"Bộ nhớ dịch: {hits} hit · dịch mới: {translated} cue"
+        if translated_srt:
+            detail += f" · SRT: {translated_srt.name}"
+        self._end_job_display("success", detail)
         self.job_progress.setValue(100)
         self.cancel_job_button.hide()
         self.autosave()
@@ -1748,6 +2395,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Đang có tác vụ", "Hãy chờ hoặc hủy tác vụ hiện tại trước.")
             return
         cues = self.project.translation_cues or self.project.subtitle_cues
+        cues = [cue for cue in cues if cue.text.strip()]
         if not cues:
             QMessageBox.information(self, "Chưa có phụ đề", "Hãy chạy STT, import SRT hoặc tạo bản dịch trước.")
             return
@@ -1795,8 +2443,8 @@ class MainWindow(QMainWindow):
         self.project.asset.proxy_path = output_path
         self.current_media_path = output_path
         self.player.setSource(QUrl.fromLocalFile(output_path))
-        self.job_label.setText("✓ Preview phụ đề hoàn tất")
-        self._end_job_display("success", "Đã nạp video có phụ đề vào preview")
+        self.job_label.setText("✓ Video đã có phụ đề và lồng tiếng")
+        self._end_job_display("success", "Đã nạp video có phụ đề/lồng tiếng vào preview · dùng Xuất gói video để tạo file cuối")
         self.job_progress.setValue(100)
         self.cancel_job_button.hide()
         self.subtitle_pipeline_active = False
@@ -1812,10 +2460,17 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Đang có tác vụ", "Hãy chờ hoặc hủy tác vụ hiện tại trước.")
             return
         cues = self.project.translation_cues or self.project.subtitle_cues
+        cues = [cue for cue in cues if cue.text.strip()]
         if not cues:
             QMessageBox.information(self, "Chưa có lời thoại", "Hãy chạy STT hoặc import SRT trước khi tạo lồng tiếng.")
             return
         voice = self.tts_voice.currentData()
+        if self.project.translation_language == "Tiếng Việt" and not vietnamese_piper_model():
+            QMessageBox.warning(
+                self, "Thiếu giọng tiếng Việt",
+                "Bản dịch tiếng Việt đã có, nhưng chưa cài model Piper tiếng Việt. Hãy thêm vi_VN-vais1000-medium vào thư mục .models trước khi tạo lồng tiếng.",
+            )
+            return
         if not voice:
             QMessageBox.warning(self, "Thiếu giọng đọc", "Không có Windows Speech voice khả dụng.")
             return
@@ -1875,6 +2530,10 @@ class MainWindow(QMainWindow):
             "audio_mode": self.edit_audio_mode.currentText(),
             "short_aspect_ratio": self.short_ratio.currentText(),
             "short_duration_seconds": self.short_duration.value(),
+            "export_preset": self.export_preset.currentText(),
+            "title_text": self.title_text.text().strip(),
+            "title_width": self.title_width.value(),
+            "title_height": self.title_height.value(),
         }
 
     def start_export_job(self):
@@ -1883,6 +2542,9 @@ class MainWindow(QMainWindow):
             return
         if self.active_worker and self.active_worker.isRunning():
             QMessageBox.information(self, "Đang có tác vụ", "Hãy chờ hoặc hủy tác vụ hiện tại trước khi xuất.")
+            return
+        if not self.run_quality_gate():
+            QMessageBox.warning(self, "Quality Gate", "Không thể đọc video nguồn. Hãy kiểm tra lại video trước khi xuất.")
             return
         enabled = {key: check.isChecked() for key, check in self.export_output_checks.items()}
         if not any(enabled.values()):
@@ -1908,7 +2570,7 @@ class MainWindow(QMainWindow):
         self.active_worker = ExportWorker(
             render_source, output_directory, cues,
             (self.project.asset.width, self.project.asset.height), self.project.name,
-            settings, enabled, self.project.asset.duration_ms,
+            settings, enabled, self.project.asset.duration_ms, self.rights_note.text(),
         )
         self.active_worker.progress.connect(self._job_progress_changed)
         self.active_worker.stage.connect(self._job_stage_changed)
@@ -2104,6 +2766,11 @@ class MainWindow(QMainWindow):
             self.job_label.setToolTip(error)
             if self.active_job.kind == "download":
                 self.source_download_button.setEnabled(True)
+                self.source_check_button.setEnabled(True)
+                self.source_check_button.setText("Kiểm tra & tải video")
+            if self.active_job.kind == "discovery":
+                self.discovery_hot_button.setEnabled(True)
+                self.discovery_search_button.setEnabled(True)
             if self.active_job.kind == "source_inspect":
                 self.source_check_button.setText("Kiểm tra lại liên kết")
             if self.active_job.kind in {"source_inspect", "download"} and any(
@@ -2138,6 +2805,42 @@ class MainWindow(QMainWindow):
                 0, lambda: self._start_download_job(pending, pending_browser, pending_cookie_file)
             )
 
+    def _active_source_platform(self, url: str | None = None) -> str:
+        selected = self.source_platform.currentData() if hasattr(self, "source_platform") else None
+        if selected:
+            return selected
+        if url:
+            try:
+                return detect_source_platform(url)
+            except DownloaderError:
+                pass
+        return "douyin"
+
+    def _set_cookie_platform(self, platform: str):
+        self.cookie_platform = platform
+        self.cookie_file_path = self.cookie_files.get(platform)
+        if hasattr(self, "cookie_ready_label"):
+            self.cookie_ready_label.setText(f"✓ Cookie {platform.title()} đã sẵn sàng")
+        if hasattr(self, "cookie_file_label"):
+            name = Path(self.cookie_file_path).name if self.cookie_file_path else "Chưa chọn cookies.txt"
+            self.cookie_file_label.setText(name)
+        if hasattr(self, "cookie_controls"):
+            self._sync_cookie_controls()
+
+    def _source_platform_changed(self, _index: int):
+        platform = self._active_source_platform(self.url_input.text() if hasattr(self, "url_input") else None)
+        self._set_cookie_platform(platform)
+        if hasattr(self, "discovery_card"):
+            self.discovery_card.setVisible(True)
+            if platform == "bilibili":
+                self.discovery_title.setText("Khám phá Bilibili")
+                self.discovery_hint.setText("Xem danh sách thịnh hành hoặc tìm video công khai Bilibili.")
+                self.discovery_status.setText("Bilibili discovery là best-effort; một số khu vực có thể yêu cầu đăng nhập.")
+            else:
+                self.discovery_title.setText("Khám phá Douyin")
+                self.discovery_hint.setText("Hot search là từ khóa thịnh hành; chọn từ khóa để tìm video.")
+                self.discovery_status.setText("Douyin discovery cần cookies.txt đang còn hiệu lực.")
+
     def choose_cookie_file(self):
         selected, _ = QFileDialog.getOpenFileName(
             self, "Chọn cookies.txt", "", "Netscape cookies (*.txt);;Tất cả tệp (*)"
@@ -2170,11 +2873,13 @@ class MainWindow(QMainWindow):
         if self.active_worker and self.active_worker.isRunning():
             QMessageBox.information(self, "Đang có tác vụ", "Hãy chờ tác vụ hiện tại hoàn tất.")
             return
-        destination = self._artifact_directory() / "auth" / "douyin-cookies.txt"
+        destination = self._artifact_directory() / "auth" / f"{self.cookie_platform}-cookies.txt"
         job = JobRecord(kind="cookie_export", label="Tạo cookies.txt từ trình duyệt", status="running")
         self.project.jobs.append(job)
         self.active_job = job
-        worker = DownloadWorker("export_cookies", "", destination, browser)
+        worker = DownloadWorker(
+            "export_cookies", "", destination, browser, cookie_platform=self.cookie_platform,
+        )
         self.active_worker = worker
         worker.completed.connect(self._cookie_exported)
         worker.failed.connect(self._job_failed)
@@ -2206,7 +2911,7 @@ class MainWindow(QMainWindow):
         except OSError as error:
             self._job_failed(str(error))
             return
-        self.cookie_file_label.setText(f"douyin-cookies.txt · {count_text} cookie · đã lưu")
+        self.cookie_file_label.setText(f"{self.cookie_platform}-cookies.txt · {count_text} cookie · đã lưu")
         self._sync_cookie_controls()
         if self.active_job:
             self.active_job.status = "completed"
@@ -2215,17 +2920,23 @@ class MainWindow(QMainWindow):
         self.job_progress.setValue(100)
         self.job_progress.hide()
         self.job_label.setText(f"✓ Đã tạo cookies.txt với {count_text} cookie Douyin")
-        self._end_job_display("success", "Cookie Douyin đã được lọc và lưu cho phiên hiện tại")
+        self._end_job_display("success", f"Cookie {self.cookie_platform.title()} đã được lọc và lưu cho phiên hiện tại")
 
     def _persist_cookie_file(self, source: Path):
-        destination = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)) / "auth" / "douyin-cookies.txt"
+        destination = (
+            Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
+            / "auth" / f"{self.cookie_platform}-cookies.txt"
+        )
         destination.parent.mkdir(parents=True, exist_ok=True)
         if source.resolve() != destination.resolve():
             temporary = destination.with_suffix(".tmp")
             shutil.copy2(source, temporary)
             temporary.replace(destination)
         self.cookie_file_path = str(destination)
-        self.app_settings.setValue("downloader/cookie_file", self.cookie_file_path)
+        self.cookie_files[self.cookie_platform] = self.cookie_file_path
+        self.app_settings.setValue(f"downloader/{self.cookie_platform}_cookie_file", self.cookie_file_path)
+        if self.cookie_platform == "douyin":
+            self.app_settings.setValue("downloader/cookie_file", self.cookie_file_path)
         self.app_settings.sync()
 
     def _sync_cookie_controls(self):
@@ -2267,12 +2978,15 @@ class MainWindow(QMainWindow):
     def run_quality_gate(self):
         if not self.project.asset.path:
             self.quality_items.setText("✕ Chưa có video đầu vào")
-            return
+            return False
         source = Path(self.project.asset.path)
         exists = source.is_file()
         rights = self.project.rights_confirmed
         cues = self.project.translation_cues or self.project.subtitle_cues
         subtitle_issues = validate_cues(cues, self.project.asset.duration_ms) if cues else []
+        cue_timing_issues = 0
+        if cues:
+            cue_timing_issues = sum(cue.duration_ms < 450 or cue.duration_ms > 12_000 for cue in cues)
         try:
             info = probe_media(source) if exists else None
         except MediaEngineError as error:
@@ -2284,6 +2998,8 @@ class MainWindow(QMainWindow):
             self.project.asset.duration_ms, self.project.asset.width, self.project.asset.height,
         )
         audio_ok = bool(info and info.audio_streams)
+        frame_rate_ok = bool(info and 20 <= info.frame_rate <= 60)
+        preset_detail = f"{self.export_preset.currentText()} · short {self.short_ratio.currentText()} / {self.short_duration.value()} giây"
         subtitle_status = "✓ Không có phụ đề được chọn" if not cues else (
             "✓ Timeline phụ đề hợp lệ" if not subtitle_issues else f"! {len(subtitle_issues)} cảnh báo phụ đề"
         )
@@ -2292,10 +3008,16 @@ class MainWindow(QMainWindow):
             + (f" · {info.width}×{info.height}" if info else f" · {media_detail}") + "\n"
             + f"{'✓' if self.project.asset.duration_ms else '!'} Thời lượng: {human_duration(self.project.asset.duration_ms)}\n"
             + f"{'✓' if audio_ok else '!'} {'Có' if audio_ok else 'Không có'} track âm thanh\n"
+            + f"{'✓' if frame_rate_ok else '!'} Frame rate {'hợp lý' if frame_rate_ok else 'cần xem lại'}"
+            + (f" · {info.frame_rate:.3g} fps\n" if info else "\n")
             + f"{subtitle_status}\n"
-            + f"{'✓' if rights else '!'} Xác nhận quyền sử dụng\n"
+            + (f"{'!' if cue_timing_issues else '✓'} {cue_timing_issues} cue có thời lượng cần xem lại\n" if cues else "")
+            + f"{'✓' if rights else '!'} Xác nhận quyền sử dụng"
+            + (" · đã có ghi chú" if self.project.settings.rights_note.strip() else " · chưa có ghi chú") + "\n"
+            + f"○ Preset xuất: {preset_detail}\n"
             + f"○ Ước tính video hoàn chỉnh: {human_size(estimate)} (H.264/AAC)"
         )
+        return bool(info)
 
     def require_engine(self, action, engine):
         QMessageBox.information(
@@ -2316,6 +3038,13 @@ class MainWindow(QMainWindow):
         self.project.settings.subtitle_style = self.subtitle_style.currentText()
         self.project.settings.short_duration_seconds = self.short_duration.value()
         self.project.settings.short_aspect_ratio = self.short_ratio.currentText()
+        self.project.settings.performance_profile = self.performance_profile.currentData() or "weak"
+        self.project.settings.stt_segment_seconds = getattr(self, "stt_segment_seconds", 600)
+        self.project.settings.export_preset = self.export_preset.currentText()
+        self.project.settings.rights_note = self.rights_note.text().strip()
+        self.project.settings.title_text = self.title_text.text().strip()
+        self.project.settings.title_width = self.title_width.value()
+        self.project.settings.title_height = self.title_height.value()
 
     def import_srt(self):
         selected, _ = QFileDialog.getOpenFileName(self, "Import phụ đề", "", "SubRip Subtitle (*.srt)")
@@ -2341,14 +3070,17 @@ class MainWindow(QMainWindow):
 
     def export_srt(self):
         self._sync_cues_from_table()
-        if not self.project.subtitle_cues:
+        translated = [cue for cue in self.project.translation_cues if cue.text.strip()]
+        cues = translated or self.project.subtitle_cues
+        if not cues:
             QMessageBox.information(self, "Chưa có phụ đề", "Hãy import hoặc thêm cue trước khi xuất.")
             return
-        selected, _ = QFileDialog.getSaveFileName(self, "Xuất phụ đề SRT", "subtitles.srt", "SubRip Subtitle (*.srt)")
+        language_suffix = "vi" if self.project.translation_language == "Tiếng Việt" else "en" if self.project.translation_language == "Tiếng Anh" else "original"
+        selected, _ = QFileDialog.getSaveFileName(self, "Xuất phụ đề SRT", f"subtitles-{language_suffix}.srt", "SubRip Subtitle (*.srt)")
         if not selected:
             return
         try:
-            Path(selected).write_text(serialize_srt(self.project.subtitle_cues), encoding="utf-8-sig")
+            Path(selected).write_text(serialize_srt(cues), encoding="utf-8-sig")
         except OSError as error:
             QMessageBox.critical(self, "Không thể xuất phụ đề", str(error))
             return
@@ -2446,11 +3178,26 @@ class MainWindow(QMainWindow):
             return
         self.project = project
         self.project_path = Path(selected)
+        resumed = 0
+        for job in self.project.jobs:
+            if job.status in {"running", "pending"}:
+                job.status = "paused"
+                job.stage = "Đã tạm dừng sau khi ứng dụng đóng; có thể chạy lại an toàn."
+                resumed += 1
+        for item in self.project.queue_items:
+            if item.status == "running":
+                item.status = "paused"
+                item.error = "Đã tạm dừng sau khi ứng dụng đóng; hãy chạy lại hàng đợi."
+                resumed += 1
         self.current_media_path = project.asset.path if Path(project.asset.path).exists() else ""
         if self.current_media_path:
             self.player.setSource(QUrl.fromLocalFile(self.current_media_path))
         self._sync_from_project()
-        self.statusBar().showMessage("Đã mở dự án", 5000)
+        message = "Đã mở dự án"
+        if resumed:
+            message += f" · {resumed} tác vụ dở dang đã chuyển sang tạm dừng"
+            self.autosave()
+        self.statusBar().showMessage(message, 7000)
 
     def new_project(self):
         if self.active_worker and self.active_worker.isRunning():
@@ -2476,6 +3223,9 @@ class MainWindow(QMainWindow):
                 return
             self.active_worker.requestInterruption()
             self.active_worker.wait(5000)
+            if self.active_job and self.active_job.status == "running":
+                self.active_job.status = "paused"
+                self.active_job.stage = "Đã tạm dừng khi đóng ứng dụng"
         self.autosave()
         self.player.stop()
         event.accept()
@@ -2492,7 +3242,7 @@ def run() -> int:
         required_handlers = (
             "check_url", "confirm_source_download", "start_stt_job",
             "start_translation_job", "start_proxy_job", "start_audio_job",
-            "import_srt", "export_srt",
+            "import_srt", "export_srt", "start_hot_discovery", "start_search_discovery",
         )
         missing = [name for name in required_handlers if not callable(getattr(window, name, None))]
         if missing:
