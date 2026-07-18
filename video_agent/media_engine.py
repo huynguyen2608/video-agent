@@ -12,6 +12,13 @@ from typing import Callable
 import av
 import imageio_ffmpeg
 
+# AAC streams with priming/skipped samples can emit a harmless libav warning
+# during probing. Keep launcher output focused on actionable failures.
+try:
+    av.logging.set_level(av.logging.ERROR)
+except (AttributeError, RuntimeError):
+    pass
+
 
 class MediaEngineError(RuntimeError):
     pass
@@ -270,8 +277,9 @@ def build_timed_audio_track(segment_paths: list[Path], start_times_ms: list[int]
         raise MediaEngineError("Danh sách audio lồng tiếng không hợp lệ")
     destination.parent.mkdir(parents=True, exist_ok=True)
     executable = find_ffmpeg()
-    # FFmpeg command lines with hundreds of inputs are unreliable on Windows.
-    # Mix at most 48 cue files per pass, then mix the small set of full-length tracks.
+    # One pass avoids re-encoding the entire timeline several times. Windows
+    # command lines remain safe below 120 short WAV inputs; larger projects are
+    # still split to stay well below the command-line and RAM limits.
     def mix(paths: list[Path], delays: list[int] | None, output: Path, callback) -> tuple[int, str]:
         command = [executable, "-hide_banner", "-loglevel", "error", "-y"]
         for path in paths:
@@ -288,7 +296,7 @@ def build_timed_audio_track(segment_paths: list[Path], start_times_ms: list[int]
         ])
         return _run_progress_job(command, duration_ms, callback, is_cancelled)
 
-    group_size = 48
+    group_size = 120
     if len(segment_paths) <= group_size:
         return_code, error = mix(segment_paths, start_times_ms, destination, progress_callback)
     else:
@@ -355,11 +363,16 @@ def render_edited_video(
     frame: str = "Không",
     color: str = "Gốc",
     subtitle_ass: Path | None = None,
-    title_file: Path | None = None,
-    title_width: int = 360,
-    title_height: int = 90,
+    logo_file: Path | None = None,
+    logo_x: int = 24,
+    logo_y: int = 24,
+    logo_width: int = 120,
+    logo_height: int = 60,
     old_subtitle_mode: str = "Không che phụ đề cũ",
     audio_mode: str = "Giữ âm thanh gốc",
+    replacement_audio_path: str = "",
+    replacement_audio_fit: str = "Cắt cuối",
+    preserve_landscape: bool = False,
     max_duration_seconds: int | None = None,
     duration_ms: int = 0,
     progress_callback: Callable[[int], None] | None = None,
@@ -377,7 +390,21 @@ def render_edited_video(
     }
     if aspect_ratio in targets:
         width, height = targets[aspect_ratio]
-        filters.append(f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}")
+        try:
+            source_info = probe_media(source)
+            source_is_landscape = source_info.width > source_info.height
+        except MediaEngineError:
+            source_is_landscape = False
+        if preserve_landscape and source_is_landscape and height > width:
+            # Short vertical exports retain every part of a horizontal source.
+            # Black padding above/below is preferable to cutting the left/right
+            # side of dialogue, titles, and important on-screen content.
+            filters.append(
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
+            )
+        else:
+            filters.append(f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}")
     if old_subtitle_mode == "Mask nền":
         filters.append("drawbox=x=0:y=ih*0.78:w=iw:h=ih*0.22:color=black@0.78:t=fill")
     elif old_subtitle_mode == "Làm mờ":
@@ -402,28 +429,47 @@ def render_edited_video(
     speed_factor = min(2.0, max(0.5, speed_factor))
     if speed_factor != 1.0:
         filters.append(f"setpts=PTS/{speed_factor}")
-    if title_file and title_file.is_file():
-        title_path = _ass_filter_path(title_file)
-        width = max(120, int(title_width))
-        height = max(36, int(title_height))
-        title_x = f"(w-{width})/2"
-        filters.append(f"drawbox=x={title_x}:y=24:w={width}:h={height}:color=black@0.62:t=fill")
-        filters.append(
-            f"drawtext=textfile='{title_path}':fontcolor=white:fontsize={max(18, min(64, height // 2))}:"
-            f"x=(w-text_w)/2:y=24+({height}-text_h)/2:line_spacing=4"
-        )
     if subtitle_ass and subtitle_ass.is_file():
         filters.append(f"ass='{_ass_filter_path(subtitle_ass)}'")
     executable = find_ffmpeg()
+    has_logo = bool(logo_file and logo_file.is_file())
+    replacement_audio = Path(replacement_audio_path) if replacement_audio_path else None
+    has_replacement_audio = bool(replacement_audio and replacement_audio.is_file())
     command = [executable, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source)]
+    if has_logo:
+        command.extend(["-loop", "1", "-i", str(logo_file)])
+    if has_replacement_audio:
+        if replacement_audio_fit == "Lặp nhạc":
+            command.extend(["-stream_loop", "-1"])
+        command.extend(["-i", str(replacement_audio)])
     if max_duration_seconds:
         command.extend(["-t", str(max_duration_seconds)])
-    if filters:
+    elif has_replacement_audio and duration_ms:
+        # A longer replacement track must never make the exported video longer
+        # than the source. Short tracks simply leave silence after they end.
+        command.extend(["-t", f"{duration_ms / 1000:.3f}"])
+    replacement_audio_index = 1 + int(has_logo)
+    if has_logo:
+        base = ",".join(filters) if filters else "null"
+        width = max(24, int(logo_width))
+        height = max(24, int(logo_height))
+        x = max(0, int(logo_x))
+        y = max(0, int(logo_y))
+        command.extend([
+            "-filter_complex",
+            f"[0:v]{base}[base];[1:v]scale={width}:{height}[cover];[base][cover]overlay={x}:{y}:eof_action=pass[v]",
+            "-map", "[v]",
+        ])
+    elif filters:
         command.extend(["-vf", ",".join(filters)])
-    if speed_factor != 1.0 and audio_mode != "Xóa âm thanh":
+    if has_replacement_audio:
+        command.extend(["-map", "0:v:0", "-map", f"{replacement_audio_index}:a:0"] if not has_logo else ["-map", f"{replacement_audio_index}:a:0"])
+    elif has_logo:
+        command.extend(["-map", "0:a?"])
+    if speed_factor != 1.0 and (audio_mode != "Xóa âm thanh" or has_replacement_audio):
         command.extend(["-af", f"atempo={speed_factor}"])
     command.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "22"])
-    if audio_mode == "Xóa âm thanh":
+    if audio_mode == "Xóa âm thanh" and not has_replacement_audio:
         command.append("-an")
     else:
         command.extend(["-c:a", "aac", "-b:a", "160k"])

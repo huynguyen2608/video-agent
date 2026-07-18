@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import time
 
 from PySide6.QtCore import QEvent, QObject, Qt, QSettings, QStandardPaths, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices
+from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -21,12 +22,14 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QGridLayout,
+    QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMainWindow,
     QMessageBox,
     QProgressBar,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -59,7 +62,10 @@ from .media_engine import (
 from .styles import APP_STYLE
 from .stt_engine import SttError, load_transcript_cache, save_transcript_cache, transcribe_audio
 from .translation_engine import TranslationError, translate_cues
-from .tts_engine import PIPER_VI_ID, TtsError, list_sapi_voices, synthesize_cues, vietnamese_piper_model
+from .tts_engine import (
+    PIPER_VI_ID, TtsError, is_piper_voice, list_piper_vietnamese_voices,
+    list_sapi_voices, piper_model_for_voice, plan_speech_cues, synthesize_cues, vietnamese_piper_model,
+)
 from .subtitles import load_srt, ms_to_timestamp, parse_srt, serialize_srt, validate_cues
 from .subtitle_render import write_ass
 
@@ -260,16 +266,17 @@ class TranslationWorker(QThread):
     completed = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, cues, target_language: str, memory_path: Path):
+    def __init__(self, cues, target_language: str, memory_path: Path, quality: str = "Offline"):
         super().__init__()
         self.cues = list(cues)
         self.target_language = target_language
         self.memory_path = memory_path
+        self.quality = quality
 
     def run(self):
         try:
             result, hits, translated = translate_cues(
-                self.cues, self.target_language, self.memory_path,
+                self.cues, self.target_language, self.memory_path, self.quality,
                 self.progress.emit, self.stage.emit, self.isInterruptionRequested,
             )
             self.completed.emit((result, self.target_language, hits, translated))
@@ -308,21 +315,24 @@ class TtsWorker(QThread):
     completed = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, source: Path, cues, voice: str, output_directory: Path, duration_ms: int):
+    def __init__(self, source: Path, cues, voice: str, output_directory: Path, duration_ms: int, speech_style: str = "natural"):
         super().__init__()
         self.source, self.cues, self.voice = source, list(cues), voice
         self.output_directory, self.duration_ms = output_directory, duration_ms
+        self.speech_style = speech_style
 
     def run(self):
         try:
+            speech_cues = plan_speech_cues(self.cues, self.speech_style)
+            self.stage.emit(f"Đã gom {len(self.cues)} cue thành {len(speech_cues)} cụm lời thoại tự nhiên")
             segments = synthesize_cues(
-                self.cues, self.voice, self.output_directory / "segments",
+                speech_cues, self.voice, self.output_directory / "segments",
                 progress_callback=lambda value: self.progress.emit(int(value * 0.55)),
                 stage_callback=self.stage.emit, is_cancelled=self.isInterruptionRequested,
             )
-            self.stage.emit("Đang đặt giọng đọc vào đúng timestamp")
+            self.stage.emit(f"Đang ghép {len(segments)} cụm giọng vào đúng timestamp")
             track = build_timed_audio_track(
-                segments, [cue.start_ms for cue in self.cues], self.output_directory / "dubbed-track.m4a", self.duration_ms,
+                segments, [cue.start_ms for cue in speech_cues], self.output_directory / "dubbed-track.m4a", self.duration_ms,
                 progress_callback=lambda value: self.progress.emit(55 + int(value * 0.25)),
                 is_cancelled=self.isInterruptionRequested,
             )
@@ -357,18 +367,31 @@ class ExportWorker(QThread):
             self.output_directory.mkdir(parents=True, exist_ok=True)
             render_settings = {
                 key: self.settings[key]
-                for key in ("aspect_ratio", "speed", "frame", "color", "old_subtitle_mode", "audio_mode", "title_width", "title_height")
+                for key in (
+                    "aspect_ratio", "speed", "frame", "color", "old_subtitle_mode", "audio_mode",
+                    "replacement_audio_path", "replacement_audio_fit",
+                )
             }
-            title_text = str(self.settings.get("title_text", "")).strip()
-            if title_text:
-                title_file = self.output_directory / "title.txt"
-                title_file.write_text(title_text, encoding="utf-8")
-                render_settings["title_file"] = title_file
-            ass_path = None
-            if self.cues:
-                self.stage.emit("Đang chuẩn bị phụ đề cho gói xuất")
-                ass_path = write_ass(
-                    self.output_directory / "subtitles.ass", self.cues, *self.media_size,
+            logo_path = Path(str(self.settings.get("logo_path", "")))
+            if logo_path.is_file():
+                render_settings.update({
+                    "logo_file": logo_path,
+                    "logo_x": int(self.settings.get("logo_x", 24)),
+                    "logo_y": int(self.settings.get("logo_y", 24)),
+                    "logo_width": int(self.settings.get("logo_width", 120)),
+                    "logo_height": int(self.settings.get("logo_height", 60)),
+                })
+            def subtitle_size(aspect_ratio: str) -> tuple[int, int]:
+                return {"9:16": (720, 1280), "1:1": (1080, 1080), "16:9": (1280, 720)}.get(
+                    aspect_ratio, self.media_size,
+                )
+
+            def create_ass(name: str, aspect_ratio: str):
+                if not self.cues:
+                    return None
+                width, height = subtitle_size(aspect_ratio)
+                return write_ass(
+                    self.output_directory / name, self.cues, width, height,
                     self.settings["subtitle_style"], self.settings["subtitle_position"],
                 )
             results: dict[str, str] = {}
@@ -376,8 +399,9 @@ class ExportWorker(QThread):
             done = 0
             if self.enabled_outputs.get("full"):
                 self.stage.emit("Đang render video hoàn chỉnh")
+                full_ass = create_ass("subtitles-full.ass", render_settings["aspect_ratio"])
                 output = render_edited_video(
-                    self.source, self.output_directory / "full-video.mp4", subtitle_ass=ass_path,
+                    self.source, self.output_directory / "full-video.mp4", subtitle_ass=full_ass,
                     duration_ms=self.duration_ms, progress_callback=lambda v: self.progress.emit(int(v / max(1, selected_count))),
                     is_cancelled=self.isInterruptionRequested, **render_settings,
                 )
@@ -392,8 +416,10 @@ class ExportWorker(QThread):
                 short_settings = dict(render_settings)
                 short_settings["aspect_ratio"] = self.settings["short_aspect_ratio"]
                 short_settings["max_duration_seconds"] = self.settings["short_duration_seconds"]
+                short_settings["preserve_landscape"] = True
+                short_ass = create_ass("subtitles-short.ass", short_settings["aspect_ratio"])
                 output = render_edited_video(
-                    self.source, self.output_directory / "short-video.mp4", subtitle_ass=ass_path,
+                    self.source, self.output_directory / "short-video.mp4", subtitle_ass=short_ass,
                     duration_ms=self.duration_ms, progress_callback=lambda v: self.progress.emit(int((done + v / 100) * 100 / max(1, selected_count))),
                     is_cancelled=self.isInterruptionRequested, **short_settings,
                 )
@@ -467,11 +493,11 @@ class DropCard(QFrame):
         self.setAcceptDrops(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 30, 28, 30)
-        layout.setSpacing(8)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(4)
         icon = QLabel("＋")
         icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon.setStyleSheet("font-size: 36px; color: #69adff;")
+        icon.setStyleSheet("font-size: 30px; color: #69adff;")
         title = QLabel("Import video từ máy")
         title.setObjectName("SectionTitle")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -509,14 +535,14 @@ class SubtitleOverlay(QLabel):
         super().__init__(text, parent)
         self._drag_offset = None
         self._resizing = False
-        self.setMinimumSize(140, 42)
-        self.resize(240, 58)
+        self.setMinimumSize(40, 30)
+        self.resize(200, 40)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setWordWrap(True)
         self.setCursor(Qt.CursorShape.SizeAllCursor)
         self.setStyleSheet(
-            "background: rgba(0, 0, 0, 180); color: white; border: 2px solid #65aaff; "
-            "border-radius: 5px; font-size: 18px; font-weight: 600; padding: 4px;"
+            "background: rgba(7, 14, 28, 235); color: #fff8d6; border: 3px dashed #ffd166; "
+            "border-radius: 6px; font-size: 12px; font-weight: 700; padding: 3px;"
         )
         self.hide()
 
@@ -554,6 +580,87 @@ class SubtitleOverlay(QLabel):
         if paths:
             self.on_file(paths[0])
             event.acceptProposedAction()
+
+
+class LogoOverlay(QLabel):
+    """Movable/resizable image guide used to cover a source watermark or logo."""
+    changed = Signal(int, int, int, int)
+    select_requested = Signal()
+
+    _border_colors = {
+        "Vàng": "#ffd166",
+        "Xanh cyan": "#39d9ff",
+        "Hồng": "#ff6bb5",
+        "Trắng": "#ffffff",
+    }
+
+    def __init__(self, parent):
+        super().__init__("BẤM ĐỂ CHỌN ẢNH / ICON", parent)
+        self._drag_offset = None
+        self._resizing = False
+        self._press_pos = None
+        self._asset_path = ""
+        self.setMinimumSize(24, 24)
+        self.resize(120, 60)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setWordWrap(True)
+        self.setScaledContents(True)
+        self.setCursor(Qt.CursorShape.SizeAllCursor)
+        self.set_border_color("Vàng")
+        self.hide()
+
+    def set_border_color(self, color_name: str):
+        color = self._border_colors.get(color_name, self._border_colors["Vàng"])
+        self.setStyleSheet(
+            f"background: rgba(7, 14, 28, 210); color: {color}; border: 3px dashed {color}; "
+            "border-radius: 6px; font-size: 11px; font-weight: 700; padding: 3px;"
+        )
+
+    def set_asset(self, path: str):
+        self._asset_path = path
+        pixmap = QPixmap(path) if path else QPixmap()
+        if pixmap.isNull():
+            self.setPixmap(QPixmap())
+            self.setText("BẤM ĐỂ CHỌN ẢNH / ICON")
+        else:
+            self.setText("")
+            self.setPixmap(pixmap)
+
+    def mousePressEvent(self, event):
+        self._resizing = event.position().x() >= self.width() - 16 and event.position().y() >= self.height() - 16
+        self._drag_offset = event.position().toPoint()
+        self._press_pos = self._drag_offset
+        self.setCursor(Qt.CursorShape.SizeFDiagCursor if self._resizing else Qt.CursorShape.ClosedHandCursor)
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if not self._drag_offset:
+            return
+        parent = self.parentWidget()
+        point = event.position().toPoint()
+        if self._resizing:
+            width = max(self.minimumWidth(), self.width() + point.x() - self._drag_offset.x())
+            height = max(self.minimumHeight(), self.height() + point.y() - self._drag_offset.y())
+            self.resize(min(width, parent.width()), min(height, parent.height()))
+        else:
+            target = self.pos() + point - self._drag_offset
+            target.setX(max(0, min(target.x(), parent.width() - self.width())))
+            target.setY(max(0, min(target.y(), parent.height() - self.height())))
+            self.move(target)
+        self.changed.emit(self.x(), self.y(), self.width(), self.height())
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        moved = self._press_pos is not None and (event.position().toPoint() - self._press_pos).manhattanLength() > 4
+        resized = self._resizing
+        self._drag_offset = None
+        self._resizing = False
+        self._press_pos = None
+        self.setCursor(Qt.CursorShape.SizeAllCursor)
+        self.changed.emit(self.x(), self.y(), self.width(), self.height())
+        if not moved and not resized:
+            self.select_requested.emit()
+        event.accept()
 
 
 class MainWindow(QMainWindow):
@@ -595,6 +702,13 @@ class MainWindow(QMainWindow):
         self.job_dialog_elapsed: QLabel | None = None
         self.job_dialog_progress: QProgressBar | None = None
         self.job_dialog_cancel: QPushButton | None = None
+        self.job_dialog_log: QPlainTextEdit | None = None
+        self.log_dialog: QDialog | None = None
+        self.log_view: QPlainTextEdit | None = None
+        self.activity_log: list[str] = []
+        self._last_log_message = ""
+        self._last_log_at = 0.0
+        self._last_logged_progress = -10
         self.job_clock = QTimer(self)
         self.job_clock.setInterval(1000)
         self.job_clock.timeout.connect(self._update_job_elapsed)
@@ -678,6 +792,10 @@ class MainWindow(QMainWindow):
         self.project_name_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.main_tabs)
         layout.addStretch()
+        log_button = QPushButton("Nhật ký")
+        log_button.setObjectName("TabAction")
+        log_button.clicked.connect(self.show_activity_log)
+        layout.addWidget(log_button)
         layout.addWidget(self.project_name_label)
         return bar
 
@@ -741,27 +859,36 @@ class MainWindow(QMainWindow):
 
     def _source_page(self):
         page, layout = self._page_shell("Chọn nguồn video", "Tải từ nền tảng hoặc dùng video có sẵn trên máy. Hai nhánh sẽ đi vào cùng một pipeline xử lý.")
+        page.setObjectName("SourcePage")
+        layout.setContentsMargins(18, 8, 18, 10)
+        layout.setSpacing(8)
         choices = QHBoxLayout()
+        choices.setSpacing(8)
         self.drop_card = DropCard(self.pick_local_video)
+        self.drop_card.setFixedHeight(168)
         choices.addWidget(self.drop_card, 1)
 
         url_card = self._card()
+        url_card.setMinimumHeight(168)
         url_layout = QVBoxLayout(url_card)
-        url_layout.setContentsMargins(24, 24, 24, 24)
+        url_layout.setContentsMargins(14, 12, 14, 12)
+        url_layout.setSpacing(4)
         url_layout.addWidget(self._label("Tải từ Douyin / Bilibili", "SectionTitle"))
-        url_layout.addWidget(self._label("Dán liên kết công khai. Downloader adapter sẽ kiểm tra nguồn trước khi tải.", "Muted"))
         self.source_platform = QComboBox()
         self.source_platform.addItem("Tự động nhận diện", None)
         self.source_platform.addItem("Douyin", "douyin")
         self.source_platform.addItem("Bilibili", "bilibili")
         self.source_platform.currentIndexChanged.connect(self._source_platform_changed)
-        url_layout.addWidget(self.source_platform)
         self.source_quality = QComboBox()
         self.source_quality.addItem("Chất lượng tốt nhất đến 1080p", 1080)
         self.source_quality.addItem("Tiết kiệm dung lượng · đến 720p", 720)
         self.source_quality.addItem("Nhanh hơn · đến 480p", 480)
         self.source_quality.setToolTip("Nguồn không có đúng chất lượng sẽ tự dùng định dạng phù hợp nhất thấp hơn.")
-        url_layout.addWidget(self.source_quality)
+        source_options = QHBoxLayout()
+        source_options.setSpacing(5)
+        source_options.addWidget(self.source_platform, 1)
+        source_options.addWidget(self.source_quality, 1)
+        url_layout.addLayout(source_options)
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText("https://www.douyin.com/video/…")
         url_layout.addWidget(self.url_input)
@@ -774,7 +901,6 @@ class MainWindow(QMainWindow):
         self.cookie_browser.addItem("Dùng cookie Microsoft Edge", "edge")
         self.cookie_browser.addItem("Dùng cookie Google Chrome", "chrome")
         self.cookie_browser.addItem("Dùng cookie Firefox", "firefox")
-        cookie_controls_layout.addWidget(self._label("Phiên trình duyệt (chỉ đọc khi bạn chọn)", "Muted"))
         cookie_controls_layout.addWidget(self.cookie_browser)
         cookie_row = QHBoxLayout()
         self.cookie_file_label = self._label("Chưa chọn cookies.txt", "Muted")
@@ -821,24 +947,27 @@ class MainWindow(QMainWindow):
         self.source_info_card.hide()
         url_layout.addWidget(self.source_info_card)
         self._sync_cookie_controls()
-        url_layout.addStretch()
         choices.addWidget(url_card, 1)
         layout.addLayout(choices)
 
         self.discovery_card = self._card()
         discovery_layout = QVBoxLayout(self.discovery_card)
-        discovery_layout.setContentsMargins(14, 12, 14, 12)
-        discovery_layout.setSpacing(7)
+        discovery_layout.setContentsMargins(12, 8, 12, 8)
+        discovery_layout.setSpacing(4)
         discovery_header = QHBoxLayout()
         self.discovery_title = self._label("Khám phá Douyin", "SectionTitle")
-        self.discovery_hint = self._label("Hot search là từ khóa thịnh hành; chọn từ khóa để tìm video.", "Muted")
+        self.discovery_hint = self._label("", "Muted")
+        self.discovery_hint.hide()
         discovery_header.addWidget(self.discovery_title)
-        discovery_header.addWidget(self.discovery_hint)
         discovery_header.addStretch()
         self.discovery_hot_button = QPushButton("Lấy hot search")
         self.discovery_hot_button.setObjectName("Secondary")
         self.discovery_hot_button.clicked.connect(self.start_hot_discovery)
         discovery_header.addWidget(self.discovery_hot_button)
+        self.discovery_use_button = QPushButton("Dùng kết quả")
+        self.discovery_use_button.setObjectName("Secondary")
+        self.discovery_use_button.clicked.connect(self.use_selected_discovery_item)
+        discovery_header.addWidget(self.discovery_use_button)
         discovery_layout.addLayout(discovery_header)
         discovery_controls = QHBoxLayout()
         self.discovery_query = QLineEdit()
@@ -873,26 +1002,22 @@ class MainWindow(QMainWindow):
         self.discovery_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.discovery_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.discovery_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.discovery_table.setMaximumHeight(185)
+        self.discovery_table.setMinimumHeight(160)
         self.discovery_table.cellDoubleClicked.connect(self.use_selected_discovery_item)
-        discovery_layout.addWidget(self.discovery_table)
-        discovery_footer = QHBoxLayout()
-        self.discovery_status = self._label("Cần cookies.txt Douyin đang còn hiệu lực để khám phá.", "Muted")
-        self.discovery_use_button = QPushButton("Dùng kết quả đã chọn")
-        self.discovery_use_button.setObjectName("Secondary")
-        self.discovery_use_button.clicked.connect(self.use_selected_discovery_item)
-        discovery_footer.addWidget(self.discovery_status, 1)
-        discovery_footer.addWidget(self.discovery_use_button)
-        discovery_layout.addLayout(discovery_footer)
+        discovery_layout.addWidget(self.discovery_table, 1)
+        self.discovery_status = self._label("", "Muted")
+        self.discovery_status.hide()
         self.discovery_items = []
-        layout.addWidget(self.discovery_card)
+        layout.addWidget(self.discovery_card, 1)
 
         queue_card = self._card()
+        queue_card.setMaximumHeight(124)
         queue_layout = QVBoxLayout(queue_card)
-        queue_layout.setContentsMargins(14, 10, 14, 10)
+        queue_layout.setContentsMargins(12, 8, 12, 8)
+        queue_layout.setSpacing(4)
         queue_header = QHBoxLayout()
-        queue_header.addWidget(self._label("Hàng đợi tải nguồn", "SectionTitle"))
-        self.queue_status = self._label("Video trong hàng đợi chỉ được tải, không thay video đang biên tập.", "Muted")
+        queue_header.addWidget(self._label("Hàng đợi", "SectionTitle"))
+        self.queue_status = self._label("0 chờ · 0 hoàn tất", "Muted")
         queue_header.addWidget(self.queue_status, 1)
         enqueue = QPushButton("+ Thêm URL hiện tại")
         enqueue.setObjectName("Secondary")
@@ -914,7 +1039,7 @@ class MainWindow(QMainWindow):
         self.queue_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.queue_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.queue_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.queue_table.setMaximumHeight(150)
+        self.queue_table.setMaximumHeight(76)
         queue_layout.addWidget(self.queue_table)
         layout.addWidget(queue_card)
 
@@ -984,15 +1109,10 @@ class MainWindow(QMainWindow):
         stage_layout.addWidget(self.video_widget)
         self.subtitle_overlay = SubtitleOverlay(self.preview_stage)
         self.subtitle_overlay.move(40, 120)
-        self.title_overlay = SubtitleOverlay(self.preview_stage, "Tiêu đề video")
-        self.title_overlay.setMinimumSize(40, 30)
-        self.title_overlay.resize(200, 40)
-        self.title_overlay.resized.connect(self._title_overlay_resized)
-        self.title_overlay.setStyleSheet(
-            "background: rgba(10, 20, 40, 210); color: white; border: 2px solid #f0b84a; "
-            "border-radius: 5px; font-size: 20px; font-weight: 700; padding: 4px;"
-        )
-        self.title_overlay.move(40, 20)
+        self.logo_overlay = LogoOverlay(self.preview_stage)
+        self.logo_overlay.move(24, 24)
+        self.logo_overlay.changed.connect(self._logo_overlay_changed)
+        self.logo_overlay.select_requested.connect(self.choose_logo_asset)
         layout.addWidget(self.preview_stage, 1)
         controls = QHBoxLayout()
         play = QPushButton("▶  Phát / Dừng")
@@ -1082,10 +1202,6 @@ class MainWindow(QMainWindow):
             speech_advanced_form.addWidget(self._label(label, "Muted")); speech_advanced_form.addWidget(widget)
         self.model_status = self._label("STT: faster-whisper small · CPU int8 · Offline", "Muted")
         speech_advanced_form.addWidget(self.model_status)
-        model_manager = QPushButton("Trạng thái model")
-        model_manager.setObjectName("Secondary")
-        model_manager.clicked.connect(self.show_model_status)
-        speech_advanced_form.addWidget(model_manager)
         form.addWidget(self.speech_advanced)
         self.subtitles_enabled = QCheckBox(); self.subtitles_enabled.setChecked(True); self.subtitles_enabled.hide()
         self.subtitle_style = QComboBox(); self.subtitle_style.addItems(["Trắng viền đen", "Vàng nổi bật", "Nền đen mờ", "Song ngữ", "Tùy chỉnh"])
@@ -1108,7 +1224,7 @@ class MainWindow(QMainWindow):
         translation, form = self._tool_tab()
         self.target_language = QComboBox(); self.target_language.addItems(["Tiếng Việt", "Tiếng Anh"])
         self.processing_mode = QComboBox(); self.processing_mode.addItems(["Offline", "Tiết kiệm", "Cân bằng", "Chất lượng cao", "Tùy chỉnh"]); self.processing_mode.currentTextChanged.connect(self._mode_changed)
-        self.translation_glossary = QLineEdit(); self.translation_glossary.setPlaceholderText("Tên riêng, thuật ngữ; cách nhau bằng dấu phẩy")
+        self.processing_mode.setToolTip("Tất cả chế độ đều dịch local. Chế độ cao dùng beam search lớn hơn, chậm hơn nhưng thường mượt hơn.")
         form.addWidget(self._label("Ngôn ngữ đích", "Muted")); form.addWidget(self.target_language)
         self.translation_advanced = QWidget()
         translation_advanced_form = QVBoxLayout(self.translation_advanced)
@@ -1117,12 +1233,6 @@ class MainWindow(QMainWindow):
         for label, widget in (("Chế độ xử lý", self.processing_mode),):
             translation_advanced_form.addWidget(self._label(label, "Muted")); translation_advanced_form.addWidget(widget)
         form.addWidget(self.translation_advanced)
-        self.glossary_options = QWidget()
-        glossary_form = QVBoxLayout(self.glossary_options)
-        glossary_form.setContentsMargins(0, 0, 0, 0)
-        glossary_form.setSpacing(4)
-        glossary_form.addWidget(self._label("Glossary dự án", "Muted")); glossary_form.addWidget(self.translation_glossary)
-        form.addWidget(self.glossary_options)
         form.addStretch()
 
         subtitle_voice, form = self._tool_tab()
@@ -1130,11 +1240,18 @@ class MainWindow(QMainWindow):
         self.dubbing_enabled.setChecked(False)
         self.dubbing_enabled.hide()
         self.tts_voice = QComboBox()
-        if vietnamese_piper_model(): self.tts_voice.addItem("Piper tiếng Việt · Vais1000 · Offline", PIPER_VI_ID)
+        for label, voice_id in list_piper_vietnamese_voices():
+            self.tts_voice.addItem(label, voice_id)
         try: voices = list_sapi_voices()
         except TtsError: voices = []
         for item in voices: self.tts_voice.addItem(f"{item.name} · {item.culture} · {item.gender}", item.name)
         form.addWidget(self._label("Giọng đọc", "Muted")); form.addWidget(self.tts_voice)
+        self.tts_style = QComboBox()
+        self.tts_style.addItem("Tự nhiên · gom câu liền nhau", "natural")
+        self.tts_style.addItem("Kể chuyện · cụm dài, nghỉ mềm", "story")
+        self.tts_style.addItem("Nhanh gọn · cụm ngắn", "compact")
+        self.tts_style.setToolTip("Chỉ thay cách ghép cue cho giọng đọc; bảng phụ đề và timestamp vẫn giữ nguyên.")
+        form.addWidget(self._label("Nhịp đọc", "Muted")); form.addWidget(self.tts_style)
         form.addStretch()
 
         edit, form = self._tool_tab()
@@ -1151,23 +1268,30 @@ class MainWindow(QMainWindow):
         form.insertWidget(2, self.edit_speed)
         form.insertWidget(2, self._label("Tốc độ", "Muted"))
         self.edit_old_subtitle_mode = QComboBox(); self.edit_old_subtitle_mode.addItems(["Không che phụ đề cũ", "Mask nền", "Làm mờ"])
-        self.edit_audio_mode = QComboBox(); self.edit_audio_mode.addItems(["Giữ âm thanh gốc", "Xóa âm thanh"])
+        self.edit_audio_mode = QComboBox(); self.edit_audio_mode.addItems([
+            "Giữ âm thanh gốc", "Xóa âm thanh", "Thay bằng audio đã chọn",
+        ])
+        self.edit_audio_mode.currentTextChanged.connect(self._sync_replacement_audio_controls)
         form.addWidget(self._label("Âm thanh", "Muted")); form.addWidget(self.edit_audio_mode)
+        self.replacement_audio_options = QWidget()
+        replacement_layout = QVBoxLayout(self.replacement_audio_options)
+        replacement_layout.setContentsMargins(0, 2, 0, 0)
+        replacement_layout.setSpacing(3)
+        replacement_row = QHBoxLayout()
+        self.replacement_audio_label = self._label("Chưa chọn audio", "Muted")
+        self.replacement_audio_label.setToolTip("Chọn nhạc hoặc audio thay thế")
+        choose_audio = QPushButton("Chọn audio")
+        choose_audio.setObjectName("Secondary")
+        choose_audio.clicked.connect(self.choose_replacement_audio)
+        replacement_row.addWidget(self.replacement_audio_label, 1)
+        replacement_row.addWidget(choose_audio)
+        self.replacement_audio_fit = QComboBox()
+        self.replacement_audio_fit.addItems(["Cắt cuối", "Lặp nhạc"])
+        replacement_layout.addLayout(replacement_row)
+        replacement_layout.addWidget(self.replacement_audio_fit)
+        form.addWidget(self.replacement_audio_options)
+        self._sync_replacement_audio_controls(self.edit_audio_mode.currentText())
 
-        self.title_text = QLineEdit()
-        self.title_text.setPlaceholderText("Tiêu đề hiển thị trên video (để trống để tắt)")
-        self.title_width = QSpinBox(); self.title_width.setRange(40, 3840); self.title_width.setValue(200); self.title_width.setSuffix(" px")
-        self.title_height = QSpinBox(); self.title_height.setRange(30, 2160); self.title_height.setValue(40); self.title_height.setSuffix(" px")
-        self.title_text.textChanged.connect(self._update_title_overlay)
-        self.title_width.valueChanged.connect(self._update_title_overlay)
-        self.title_height.valueChanged.connect(self._update_title_overlay)
-        title_section_label = self._label("Tiêu đề trên video", "Muted")
-        title_size_label = self._label("Khung tiêu đề (rộng / cao)", "Muted")
-        title_size = QHBoxLayout(); title_size.addWidget(self.title_width); title_size.addWidget(self.title_height)
-        form.insertLayout(0, title_size)
-        form.insertWidget(0, title_size_label)
-        form.insertWidget(0, self.title_text)
-        form.insertWidget(0, title_section_label)
         form.addStretch()
 
         export, form = self._tool_tab()
@@ -1233,7 +1357,12 @@ class MainWindow(QMainWindow):
         tab_actions_layout = QHBoxLayout(tab_actions)
         tab_actions_layout.setContentsMargins(0, 0, 4, 0)
         tab_actions_layout.setSpacing(4)
-        for label, callback in (("Import SRT", self.import_srt), ("Xuất SRT", self.export_srt), ("+ Cue", self.add_subtitle_cue)):
+        for label, callback in (
+            ("Import SRT", self.import_srt),
+            ("Lưu SRT đã dịch", self.export_srt),
+            ("Kiểm tra dịch", self.check_translation),
+            ("Chèn logo", self.open_logo_tool),
+        ):
             button = QPushButton(label)
             button.setObjectName("TabAction")
             button.clicked.connect(callback)
@@ -1245,7 +1374,17 @@ class MainWindow(QMainWindow):
         timeline_layout.setContentsMargins(10, 8, 10, 8)
         self.subtitle_table = QTableWidget(0, 6)
         self.subtitle_table.setHorizontalHeaderLabels(["#", "Bắt đầu", "Kết thúc", "Lời gốc", "Tiếng Việt", "Tiếng Anh"])
-        self.subtitle_table.horizontalHeader().setStretchLastSection(True); self.subtitle_table.verticalHeader().setVisible(False)
+        # Keep the three language columns equally readable.  The timestamp
+        # columns stay compact, while all text columns share the remaining width.
+        subtitle_header = self.subtitle_table.horizontalHeader()
+        subtitle_header.setStretchLastSection(False)
+        for column, width in ((0, 48), (1, 96), (2, 96)):
+            subtitle_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+            self.subtitle_table.setColumnWidth(column, width)
+        for column in (3, 4, 5):
+            subtitle_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
+        self.subtitle_table.verticalHeader().setVisible(False)
+        self.subtitle_table.setWordWrap(False)
         self.subtitle_table.itemChanged.connect(self._subtitle_table_changed)
         timeline_layout.addWidget(self.subtitle_table)
         self.subtitle_summary = self._label("Chưa có cue. Import SRT hoặc phân tích lời thoại.", "Muted"); timeline_layout.addWidget(self.subtitle_summary)
@@ -1703,7 +1842,7 @@ class MainWindow(QMainWindow):
                 self.queue_table.setItem(row, column, cell)
         pending = sum(item.status in {"pending", "paused"} for item in self.project.queue_items)
         complete = sum(item.status == "completed" for item in self.project.queue_items)
-        self.queue_status.setText(f"{pending} chờ · {complete} hoàn tất · tải tuần tự để tiết kiệm RAM")
+        self.queue_status.setText(f"{pending} chờ · {complete} hoàn tất")
 
     def enqueue_source_url(self):
         url = self.url_input.text().strip()
@@ -1897,6 +2036,12 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Đang có tác vụ", "Hãy chờ hoặc hủy tác vụ hiện tại trước.")
             return
         self.last_source_info = None
+        cookie_mode = "cookies.txt" if self.cookie_file_path else ("browser" if self.cookie_browser.currentData() else "không dùng cookie")
+        self._append_activity_log(f"URL: {normalized_url}", "SOURCE")
+        self._append_activity_log(
+            f"Nền tảng: {platform.title()} | tối đa {int(self.source_quality.currentData() or 1080)}p | xác thực: {cookie_mode}",
+            "SOURCE",
+        )
         self.source_info_card.hide()
         self.source_check_button.setText("Đang kiểm tra…")
         job = JobRecord(kind="source_inspect", label="Kiểm tra liên kết", status="running")
@@ -1930,6 +2075,10 @@ class MainWindow(QMainWindow):
         self.source_info_details.setText(
             f"{info.platform.title()} · {info.uploader} · {duration} · {info.extractor}"
         )
+        self._append_activity_log(f"Metadata: {info.title}", "META")
+        self._append_activity_log(
+            f"Tác giả: {info.uploader} | thời lượng: {duration} | extractor: {info.extractor}", "META"
+        )
         self.source_info_card.show()
         self.last_source_info = info
         self.last_source_cookie_browser = self.cookie_browser.currentData()
@@ -1962,12 +2111,15 @@ class MainWindow(QMainWindow):
     def _start_download_job(self, info: SourceInfo, cookie_browser: str | None = None,
                             cookie_file: str | None = None):
         destination = self._artifact_directory() / "source"
+        quality = int(self.source_quality.currentData() or 1080)
+        self._append_activity_log(f"Chuẩn bị tải: {info.title}", "DOWNLOAD")
+        self._append_activity_log(f"Định dạng MP4, giới hạn {quality}p | đích: {destination}", "DOWNLOAD")
         job = JobRecord(kind="download", label="Tải video nguồn", status="running")
         self.project.jobs.append(job)
         self.active_job = job
         worker = DownloadWorker(
             "download", info.url, destination, cookie_browser, cookie_file,
-            max_height=int(self.source_quality.currentData() or 1080),
+            max_height=quality,
         )
         self.active_worker = worker
         worker.progress.connect(self._job_progress_changed)
@@ -2010,6 +2162,10 @@ class MainWindow(QMainWindow):
             # The downloaded media remains usable even if the optional history file cannot be updated.
             pass
         self.current_media_path = str(source)
+        self._append_activity_log(
+            f"Tệp đầu ra: {source.name} | {human_size(source.stat().st_size)} | {media.width}×{media.height} | {human_duration(media.duration_ms)}",
+            "OUTPUT",
+        )
         self.player.setSource(QUrl.fromLocalFile(str(source)))
         self.job_label.setText("✓ Tải và kiểm tra video hoàn tất")
         self._end_job_display("success", "Đã tải, ghép và probe media")
@@ -2032,12 +2188,27 @@ class MainWindow(QMainWindow):
         self.source_language.setCurrentText(settings.source_language)
         self.target_language.setCurrentText(settings.target_language)
         self.processing_mode.setCurrentText(settings.processing_mode)
+        style_index = self.tts_style.findData(settings.tts_style)
+        if style_index >= 0:
+            self.tts_style.setCurrentIndex(style_index)
         self.subtitles_enabled.setChecked(settings.subtitles_enabled)
         self.dubbing_enabled.setChecked(settings.dubbing_enabled)
         self.subtitle_position.setCurrentText(settings.subtitle_position)
         self.subtitle_style.setCurrentText(settings.subtitle_style)
+        self.edit_controls["Tỷ lệ khung hình"].setCurrentText(settings.edit_aspect_ratio)
+        self.edit_speed.setValue(settings.edit_speed)
+        self.edit_controls["Khung / nền"].setCurrentText(settings.edit_frame)
+        self.edit_controls["Màu sắc"].setCurrentText(settings.edit_color)
+        self.subtitle_old_mode.setCurrentText(settings.old_subtitle_mode)
+        self.edit_audio_mode.setCurrentText(settings.audio_mode)
         self.short_duration.setValue(settings.short_duration_seconds)
         self.short_ratio.setCurrentText(settings.short_aspect_ratio)
+        self.replacement_audio_fit.setCurrentText(settings.replacement_audio_fit)
+        self.replacement_audio_label.setText(
+            Path(settings.replacement_audio_path).name if settings.replacement_audio_path else "Chưa chọn audio"
+        )
+        self.replacement_audio_label.setToolTip(settings.replacement_audio_path or "Chọn nhạc hoặc audio thay thế")
+        self._sync_replacement_audio_controls(self.edit_audio_mode.currentText())
         profile_index = self.performance_profile.findData(settings.performance_profile)
         if profile_index >= 0:
             self.performance_profile.setCurrentIndex(profile_index)
@@ -2046,10 +2217,12 @@ class MainWindow(QMainWindow):
         if preset_index >= 0:
             self.export_preset.setCurrentIndex(preset_index)
         self.rights_note.setText(settings.rights_note)
-        self.title_text.setText(settings.title_text)
-        self.title_width.setValue(settings.title_width)
-        self.title_height.setValue(settings.title_height)
-        self._update_title_overlay()
+        if hasattr(self, "logo_overlay"):
+            self.logo_overlay.set_asset(settings.logo_path)
+            self.logo_overlay.move(settings.logo_x, settings.logo_y)
+            self.logo_overlay.resize(settings.logo_width, settings.logo_height)
+            self.logo_overlay.set_border_color(settings.logo_border_color)
+            self.logo_overlay.setVisible(bool(settings.logo_path))
         asset = self.project.asset
         if asset.path:
             self.media_card.show()
@@ -2129,26 +2302,70 @@ class MainWindow(QMainWindow):
         custom = position == "Tự chọn vị trí"
         self.subtitle_overlay.setVisible(custom)
         if custom and self.subtitle_overlay.parentWidget():
+            self.subtitle_overlay.setText("PHỤ ĐỀ · KÉO ĐỂ ĐẶT VỊ TRÍ")
+            self.subtitle_overlay.resize(200, 40)
             parent = self.subtitle_overlay.parentWidget()
             x = max(0, (parent.width() - self.subtitle_overlay.width()) // 2)
             y = max(0, parent.height() - self.subtitle_overlay.height() - 36)
             self.subtitle_overlay.move(x, y)
             self.subtitle_overlay.raise_()
 
-    def _update_title_overlay(self, *_args):
-        if not hasattr(self, "title_overlay") or not hasattr(self, "title_text"):
+    def open_logo_tool(self):
+        """Reveal the direct-manipulation logo box; no configuration modal."""
+        self._sync_logo_overlay()
+        self.logo_overlay.setVisible(True)
+        self.logo_overlay.raise_()
+
+    def choose_logo_asset(self):
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "Chọn ảnh hoặc icon che logo", "",
+            "Hình ảnh (*.png *.jpg *.jpeg *.webp *.bmp);;Tất cả tệp (*)",
+        )
+        if not selected:
             return
-        text = self.title_text.text().strip()
-        self.title_overlay.setVisible(bool(text))
-        if not text:
+        self.project.settings.logo_path = selected
+        self.logo_overlay.set_asset(selected)
+        self.logo_overlay.setVisible(True)
+        self.logo_overlay.raise_()
+        self._sync_logo_overlay()
+        self.autosave()
+
+    def choose_replacement_audio(self):
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "Chọn audio thay thế", "",
+            "Audio (*.mp3 *.m4a *.aac *.wav *.flac *.ogg);;Tất cả tệp (*)",
+        )
+        if not selected:
             return
-        self.title_overlay.setText(text)
-        self.title_overlay.resize(self.title_width.value(), self.title_height.value())
-        parent = self.title_overlay.parentWidget()
-        if parent:
-            x = max(0, (parent.width() - self.title_overlay.width()) // 2)
-            self.title_overlay.move(x, 18)
-        self.title_overlay.raise_()
+        self.project.settings.replacement_audio_path = selected
+        self.replacement_audio_label.setText(Path(selected).name)
+        self.replacement_audio_label.setToolTip(selected)
+        self.edit_audio_mode.setCurrentText("Thay bằng audio đã chọn")
+        self.autosave()
+
+    def _sync_replacement_audio_controls(self, mode: str):
+        if not hasattr(self, "replacement_audio_options"):
+            return
+        self.replacement_audio_options.setVisible(mode == "Thay bằng audio đã chọn")
+
+    def remove_logo_asset(self):
+        self.project.settings.logo_path = ""
+        self.logo_overlay.set_asset("")
+        self.logo_overlay.setVisible(True)
+        self.autosave()
+
+    def _sync_logo_overlay(self):
+        settings = self.project.settings
+        path = settings.logo_path
+        self.logo_overlay.set_asset(path)
+        self.logo_overlay.move(settings.logo_x, settings.logo_y)
+        self.logo_overlay.resize(settings.logo_width, settings.logo_height)
+        self.logo_overlay.set_border_color(settings.logo_border_color)
+
+    def _logo_overlay_changed(self, x: int, y: int, width: int, height: int):
+        settings = self.project.settings
+        settings.logo_x, settings.logo_y = x, y
+        settings.logo_width, settings.logo_height = width, height
 
     def _check_media_engine(self):
         try:
@@ -2330,7 +2547,9 @@ class MainWindow(QMainWindow):
         job = JobRecord(kind="translation", label=f"Dịch sang {target}", status="running")
         self.project.jobs.append(job)
         self.active_job = job
-        worker = TranslationWorker(self.project.subtitle_cues, target, memory_path)
+        worker = TranslationWorker(
+            self.project.subtitle_cues, target, memory_path, self.processing_mode.currentText(),
+        )
         self.active_worker = worker
         worker.progress.connect(self._job_progress_changed)
         worker.stage.connect(self._job_stage_changed)
@@ -2346,6 +2565,8 @@ class MainWindow(QMainWindow):
         cues, target, hits, translated = payload
         self.project.translation_cues = cues
         self.project.translation_language = target
+        # Save a local review report alongside the auto-generated translated SRT.
+        review_issues, review_path = self._review_translation(write_report=True)
         if "Dịch" not in self.project.completed_steps:
             self.project.completed_steps.append("Dịch")
         if self.active_job:
@@ -2361,9 +2582,26 @@ class MainWindow(QMainWindow):
             )
         except OSError:
             translated_srt = None
+        review_note = f"Translation review: {len(review_issues)} warning(s)"
+        if review_path:
+            review_note += f" · {review_path.name}"
+        self._append_activity_log(review_note)
+        self.statusBar().showMessage(f"SRT va bao cao kiem tra da san sang: {review_note}", 10000)
         self._refresh_translation_table()
         self.job_label.setText(f"✓ Dịch hoàn tất · {len(cues)} cue")
         if self.subtitle_pipeline_active:
+            missing_translation = self._translation_missing_count()
+            if missing_translation:
+                self.subtitle_pipeline_active = False
+                self.subtitle_pipeline_next = None
+                self._end_job_display(
+                    "failed", f"Dịch chưa đủ {missing_translation} cue · chưa tạo lồng tiếng để tránh mất nội dung"
+                )
+                QMessageBox.warning(
+                    self, "Dịch chưa hoàn chỉnh",
+                    f"Còn {missing_translation} cue trống. App đã dừng trước bước lồng tiếng để không bỏ sót nội dung.",
+                )
+                return
             self.subtitle_pipeline_next = "tts"
             self._job_stage_changed("Đã dịch xong · chuẩn bị tạo lồng tiếng")
             self.autosave()
@@ -2378,6 +2616,78 @@ class MainWindow(QMainWindow):
 
     def _refresh_translation_table(self):
         self._refresh_subtitle_table()
+
+    def _review_translation(self, write_report: bool = False) -> tuple[list[str], Path | None]:
+        """Flag suspicious translated cues locally without altering the user's text."""
+        source_cues = self.project.subtitle_cues
+        translated_cues = self.project.translation_cues
+        issues: list[str] = []
+        target = self.project.translation_language or self.target_language.currentText()
+        cjk = re.compile(r"[\u3400-\u9fff]")
+        for index, source in enumerate(source_cues):
+            original = source.text.strip()
+            translated = translated_cues[index].text.strip() if index < len(translated_cues) else ""
+            if original and not translated:
+                issues.append(f"Cue {index + 1}: chua co ban dich.")
+                continue
+            if not translated:
+                continue
+            if target == "Tiếng Việt" and cjk.search(translated):
+                issues.append(f"Cue {index + 1}: con ky tu Trung trong ban dich.")
+            normalized_source = re.sub(r"\s+", " ", original).casefold()
+            normalized_translation = re.sub(r"\s+", " ", translated).casefold()
+            if normalized_source and normalized_source == normalized_translation:
+                issues.append(f"Cue {index + 1}: ban dich trung nguyen van.")
+            duration_seconds = max(0.1, (source.end_ms - source.start_ms) / 1000)
+            if len(translated.replace(" ", "")) / duration_seconds > 24:
+                issues.append(f"Cue {index + 1}: qua dai so voi thoi gian hien thi.")
+        report_path: Path | None = None
+        if write_report:
+            report_path = self._artifact_directory() / "translation" / "translation-review.txt"
+            try:
+                report_path.parent.mkdir(parents=True, exist_ok=True)
+                lines = [
+                    f"Translation review: {target}",
+                    f"Source cues: {len(source_cues)}",
+                    f"Warnings: {len(issues)}",
+                    "",
+                    *(issues or ["No automatic structural warnings found."]),
+                ]
+                report_path.write_text("\n".join(lines), encoding="utf-8")
+            except OSError:
+                report_path = None
+        return issues, report_path
+
+    def _translation_missing_count(self) -> int:
+        """Detect old grouped translations and incomplete local model results."""
+        if not self.project.translation_cues:
+            return 0
+        missing = 0
+        for index, source in enumerate(self.project.subtitle_cues):
+            translated = self.project.translation_cues[index] if index < len(self.project.translation_cues) else None
+            if source.text.strip() and (
+                translated is None
+                or not translated.text.strip()
+                or translated.start_ms != source.start_ms
+                or translated.end_ms != source.end_ms
+            ):
+                missing += 1
+        return missing
+
+    def check_translation(self):
+        self._sync_cues_from_table()
+        if not self.project.translation_cues:
+            QMessageBox.information(self, "Chưa có bản dịch", "Hãy tạo bản dịch trước khi kiểm tra.")
+            return
+        issues, report_path = self._review_translation(write_report=True)
+        if issues:
+            preview = "\n".join(f"• {item}" for item in issues[:12])
+            extra = f"\n… và {len(issues) - 12} cảnh báo khác." if len(issues) > 12 else ""
+            QMessageBox.warning(self, "Cần kiểm tra bản dịch", f"Phát hiện {len(issues)} cảnh báo:\n\n{preview}{extra}")
+        else:
+            QMessageBox.information(self, "Kiểm tra bản dịch", "Không phát hiện lỗi hình thức. Hãy vẫn đọc lại nội dung trước khi xuất.")
+        if report_path:
+            self.statusBar().showMessage(f"Báo cáo kiểm tra đã lưu: {report_path}", 10000)
 
     def _translation_table_changed(self, item):
         if item.column() not in {4, 5}:
@@ -2403,16 +2713,10 @@ class MainWindow(QMainWindow):
         if self.active_worker and self.active_worker.isRunning():
             QMessageBox.information(self, "Đang có tác vụ", "Hãy chờ hoặc hủy tác vụ hiện tại trước.")
             return
-        cues = self.project.translation_cues or self.project.subtitle_cues
-        cues = [cue for cue in cues if cue.text.strip()]
+        cues = self._subtitle_cues_for_render()
         if not cues:
             QMessageBox.information(self, "Chưa có phụ đề", "Hãy chạy STT, import SRT hoặc tạo bản dịch trước.")
             return
-        if self.subtitle_style.currentText() == "Song ngữ" and self.project.translation_cues:
-            cues = [
-                type(source)(source.start_ms, source.end_ms, f"{source.text}\n{translated.text}", "bilingual")
-                for source, translated in zip(self.project.subtitle_cues, self.project.translation_cues)
-            ]
         directory = self._artifact_directory() / "subtitle-preview"
         ass_path = directory / "subtitles.ass"
         output_path = directory / "preview-subtitled.mp4"
@@ -2468,32 +2772,42 @@ class MainWindow(QMainWindow):
         if self.active_worker and self.active_worker.isRunning():
             QMessageBox.information(self, "Đang có tác vụ", "Hãy chờ hoặc hủy tác vụ hiện tại trước.")
             return
+        missing_translation = self._translation_missing_count()
+        if self.project.translation_cues and missing_translation:
+            QMessageBox.warning(
+                self, "Bản dịch chưa đầy đủ",
+                f"Còn {missing_translation} cue thiếu hoặc lệch timestamp. Hãy chạy lại tạo phụ đề để dịch đủ trước khi lồng tiếng.",
+            )
+            return
         cues = self.project.translation_cues or self.project.subtitle_cues
         cues = [cue for cue in cues if cue.text.strip()]
         if not cues:
             QMessageBox.information(self, "Chưa có lời thoại", "Hãy chạy STT hoặc import SRT trước khi tạo lồng tiếng.")
             return
         voice = self.tts_voice.currentData()
-        if self.project.translation_language == "Tiếng Việt" and not vietnamese_piper_model():
+        if self.project.translation_language == "Tiếng Việt" and not piper_model_for_voice(voice or PIPER_VI_ID):
             QMessageBox.warning(
                 self, "Thiếu giọng tiếng Việt",
-                "Bản dịch tiếng Việt đã có, nhưng chưa cài model Piper tiếng Việt. Hãy thêm vi_VN-vais1000-medium vào thư mục .models trước khi tạo lồng tiếng.",
+                "Bản dịch tiếng Việt đã có, nhưng chưa thấy model Piper tiếng Việt đã chọn. Hãy đặt cặp .onnx và .onnx.json vào thư mục .models rồi mở lại app.",
             )
             return
         if not voice:
             QMessageBox.warning(self, "Thiếu giọng đọc", "Không có Windows Speech voice khả dụng.")
             return
-        if self.project.translation_language == "Tiếng Việt" and voice != PIPER_VI_ID:
+        if self.project.translation_language == "Tiếng Việt" and not is_piper_voice(voice):
             QMessageBox.warning(
                 self, "Chọn giọng Việt",
-                "Vui lòng chọn 'Piper tiếng Việt · Vais1000 · Offline' để lồng tiếng Việt.",
+                "Vui lòng chọn một giọng Piper tiếng Việt đã cài để lồng tiếng Việt.",
             )
             return
         directory = self._artifact_directory() / "tts-preview"
         job = JobRecord(kind="tts_preview", label="Tạo preview lồng tiếng", status="running")
         self.project.jobs.append(job)
         self.active_job = job
-        worker = TtsWorker(Path(self.project.asset.path), cues, voice, directory, self.project.asset.duration_ms)
+        worker = TtsWorker(
+            Path(self.project.asset.path), cues, voice, directory, self.project.asset.duration_ms,
+            self.tts_style.currentData() or "natural",
+        )
         self.active_worker = worker
         worker.progress.connect(self._job_progress_changed)
         worker.stage.connect(self._job_stage_changed)
@@ -2537,13 +2851,28 @@ class MainWindow(QMainWindow):
             "subtitle_position": self.subtitle_position.currentText(),
             "old_subtitle_mode": self.subtitle_old_mode.currentText(),
             "audio_mode": self.edit_audio_mode.currentText(),
+            "replacement_audio_path": self.project.settings.replacement_audio_path,
+            "replacement_audio_fit": self.replacement_audio_fit.currentText(),
             "short_aspect_ratio": self.short_ratio.currentText(),
             "short_duration_seconds": self.short_duration.value(),
             "export_preset": self.export_preset.currentText(),
-            "title_text": self.title_text.text().strip(),
-            "title_width": self.title_width.value(),
-            "title_height": self.title_height.value(),
+            "logo_path": self.project.settings.logo_path,
+            "logo_x": self.project.settings.logo_x,
+            "logo_y": self.project.settings.logo_y,
+            "logo_width": self.project.settings.logo_width,
+            "logo_height": self.project.settings.logo_height,
         }
+
+    def _subtitle_cues_for_render(self):
+        """Use the same subtitle content decision for preview, full, and short exports."""
+        self._sync_cues_from_table()
+        if self.subtitle_style.currentText() == "Song ngữ" and self.project.translation_cues:
+            return [
+                type(source)(source.start_ms, source.end_ms, f"{source.text}\n{translated.text}", "bilingual")
+                for source, translated in zip(self.project.subtitle_cues, self.project.translation_cues)
+                if source.text.strip() or translated.text.strip()
+            ]
+        return [cue for cue in (self.project.translation_cues or self.project.subtitle_cues) if cue.text.strip()]
 
     def start_export_job(self):
         if not self.project.asset.path:
@@ -2552,6 +2881,11 @@ class MainWindow(QMainWindow):
         if self.active_worker and self.active_worker.isRunning():
             QMessageBox.information(self, "Đang có tác vụ", "Hãy chờ hoặc hủy tác vụ hiện tại trước khi xuất.")
             return
+        if self.edit_audio_mode.currentText() == "Thay bằng audio đã chọn":
+            audio_path = Path(self.project.settings.replacement_audio_path)
+            if not audio_path.is_file():
+                QMessageBox.warning(self, "Chưa có audio", "Hãy chọn một tệp audio trước khi xuất video.")
+                return
         if not self.run_quality_gate():
             QMessageBox.warning(self, "Quality Gate", "Không thể đọc video nguồn. Hãy kiểm tra lại video trước khi xuất.")
             return
@@ -2569,7 +2903,7 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 return
         output_directory = self._artifact_directory() / "exports"
-        cues = self.project.translation_cues or self.project.subtitle_cues
+        cues = self._subtitle_cues_for_render()
         settings = self._export_render_settings()
         job = JobRecord(kind="export", label="Xuất gói video", status="running")
         self.project.jobs.append(job)
@@ -2652,36 +2986,135 @@ class MainWindow(QMainWindow):
             self.job_dialog_progress.setValue(value)
         if self.active_job:
             self.active_job.progress = value
+        # Progress updates can arrive dozens of times per second. Keep only
+        # meaningful milestones in the readable activity log.
+        if value >= 100 or value - self._last_logged_progress >= 10:
+            self._last_logged_progress = value
+            self._append_activity_log(f"Tiến độ {value}%", "PROGRESS")
 
     def _ensure_job_dialog(self):
         if self.job_dialog:
             return
         dialog = QDialog(self)
         dialog.setWindowTitle("Đang xử lý video")
-        dialog.setModal(True)
-        dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+        # Window-modal keeps the editor locked but leaves the dialog itself
+        # fully interactive on Windows (close and cancel always receive clicks).
+        dialog.setModal(False)
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
         dialog.setMinimumWidth(440)
         dialog.setObjectName("JobDialog")
-        dialog.setWindowFlags(dialog.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
+        dialog.setWindowFlags(
+            Qt.WindowType.Dialog | Qt.WindowType.WindowTitleHint | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
         dialog_layout = QVBoxLayout(dialog)
         dialog_layout.setContentsMargins(22, 20, 22, 18)
         dialog_layout.setSpacing(10)
         self.job_dialog_title = self._label("Đang chuẩn bị", "SectionTitle")
         self.job_dialog_stage = self._label("", "Muted")
+        self.job_dialog_stage.hide()
         self.job_dialog_elapsed = self._label("Đã chạy: 00:00", "Muted")
         self.job_dialog_progress = QProgressBar()
         self.job_dialog_progress.setRange(0, 100)
+        self.job_dialog_log = QPlainTextEdit()
+        self.job_dialog_log.setObjectName("ActivityLog")
+        self.job_dialog_log.setReadOnly(True)
+        self.job_dialog_log.setStyleSheet(
+            "QPlainTextEdit { background: #090f1c; color: #e4efff; border: 1px solid #3d8cff; "
+            "border-radius: 6px; padding: 8px; font-family: Cascadia Mono, Consolas, monospace; font-size: 11px; }"
+        )
+        self.job_dialog_log.setMaximumBlockCount(200)
+        self.job_dialog_log.setMinimumHeight(190)
+        self.job_dialog_log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.job_dialog_log.setPlaceholderText("Nhật ký tác vụ sẽ hiển thị tại đây…")
         self.job_dialog_cancel = QPushButton("Hủy tác vụ")
         self.job_dialog_cancel.setObjectName("Danger")
         self.job_dialog_cancel.clicked.connect(self.cancel_active_job)
-        dialog_layout.addWidget(self.job_dialog_title)
-        dialog_layout.addWidget(self.job_dialog_stage)
+        title_row = QHBoxLayout()
+        title_row.addWidget(self.job_dialog_title)
+        title_row.addStretch()
+        title_row.addWidget(self.job_dialog_elapsed)
+        dialog_layout.addLayout(title_row)
         dialog_layout.addWidget(self.job_dialog_progress)
-        dialog_layout.addWidget(self.job_dialog_elapsed)
+        dialog_layout.addWidget(self.job_dialog_log)
         dialog_layout.addSpacing(3)
         dialog_layout.addWidget(self.job_dialog_cancel)
         dialog.rejected.connect(self.cancel_active_job)
         self.job_dialog = dialog
+
+    def _append_activity_log(self, message: str, level: str = "INFO"):
+        """Record useful events while suppressing noisy repeated worker callbacks."""
+        text = " ".join(str(message).split())
+        now = time.monotonic()
+        if text == self._last_log_message and now - self._last_log_at < 4:
+            return
+        self._last_log_message = text
+        self._last_log_at = now
+        entry = f"[{time.strftime('%H:%M:%S')}] {level:<8} {text}"
+        self.activity_log.append(entry)
+        if len(self.activity_log) > 500:
+            self.activity_log = self.activity_log[-500:]
+        self._refresh_activity_log_views()
+
+    def _refresh_activity_log_views(self):
+        """Replace the document atomically; reliable for live QThread signals on Windows."""
+        text = "\n".join(self.activity_log)
+        for view in (self.job_dialog_log, self.log_view):
+            if view is not None:
+                view.setPlainText(text)
+                view.verticalScrollBar().setValue(view.verticalScrollBar().maximum())
+
+    def show_activity_log(self):
+        if self.log_dialog is None:
+            dialog = QDialog(self)
+            dialog.setWindowTitle("Nhật ký hoạt động")
+            dialog.setObjectName("LogDialog")
+            dialog.resize(760, 460)
+            layout = QVBoxLayout(dialog)
+            layout.setContentsMargins(16, 14, 16, 14)
+            layout.setSpacing(8)
+            header = QHBoxLayout()
+            header.addWidget(self._label("Nhật ký hoạt động", "SectionTitle"))
+            header.addStretch()
+            live = self._label("● LIVE", "Badge")
+            header.addWidget(live)
+            view = QPlainTextEdit()
+            view.setObjectName("ActivityLog")
+            view.setReadOnly(True)
+            view.setStyleSheet(
+                "QPlainTextEdit { background: #090f1c; color: #e4efff; border: 1px solid #3d8cff; "
+                "border-radius: 6px; padding: 8px; font-family: Cascadia Mono, Consolas, monospace; font-size: 11px; }"
+            )
+            view.setMaximumBlockCount(500)
+            view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+            view.setPlaceholderText("Chưa có hoạt động nào trong phiên này.")
+            clear_button = QPushButton("Xóa nhật ký")
+            clear_button.setObjectName("Secondary")
+            clear_button.clicked.connect(self._clear_activity_log)
+            copy_button = QPushButton("Sao chép")
+            copy_button.setObjectName("Secondary")
+            copy_button.clicked.connect(lambda: QApplication.clipboard().setText(view.toPlainText()))
+            actions = QHBoxLayout()
+            actions.addStretch()
+            actions.addWidget(copy_button)
+            actions.addWidget(clear_button)
+            layout.addLayout(header)
+            layout.addWidget(view, 1)
+            layout.addLayout(actions)
+            self.log_dialog = dialog
+            self.log_view = view
+        assert self.log_dialog is not None and self.log_view is not None
+        self._refresh_activity_log_views()
+        self.log_dialog.show()
+        self.log_dialog.raise_()
+        self.log_dialog.activateWindow()
+
+    def _clear_activity_log(self):
+        self.activity_log.clear()
+        if self.log_view:
+            self.log_view.clear()
+        if self.job_dialog_log:
+            self.job_dialog_log.clear()
 
     def _show_job_dialog(self, title: str, stage: str, determinate: bool):
         self._ensure_job_dialog()
@@ -2691,6 +3124,8 @@ class MainWindow(QMainWindow):
         self.job_dialog_progress.setRange(0, 100 if determinate else 0)
         if determinate:
             self.job_dialog_progress.setValue(0)
+        if self.job_dialog_log:
+            self._refresh_activity_log_views()
         self.job_dialog_cancel.setEnabled(True)
         self.job_dialog.show()
         self.job_dialog.raise_()
@@ -2712,6 +3147,9 @@ class MainWindow(QMainWindow):
         self.job_started_at = time.monotonic()
         self.job_elapsed_label.setText("Đã chạy: 00:00")
         self.job_clock.start()
+        self._last_logged_progress = -10
+        self._append_activity_log(f"Bắt đầu tác vụ: {title}", "START")
+        self._append_activity_log(stage, "STEP")
         self._show_job_dialog(title, stage, determinate)
 
     def _job_stage_changed(self, stage: str):
@@ -2720,6 +3158,7 @@ class MainWindow(QMainWindow):
             self.job_dialog_stage.setText(stage)
         if self.active_job:
             self.active_job.stage = stage
+        self._append_activity_log(stage, "STEP")
 
     def _update_job_elapsed(self):
         if not self.job_started_at:
@@ -2744,6 +3183,8 @@ class MainWindow(QMainWindow):
         else:
             self.job_label.setStyleSheet("color: #ff8196; font-weight: 600;")
         self._update_job_elapsed()
+        outcome = {"success": "Hoàn tất", "cancelled": "Đã hủy"}.get(status, "Lỗi")
+        self._append_activity_log(f"{outcome}: {stage}", "DONE" if status == "success" else "ERROR")
         self._hide_job_dialog()
 
     def _job_completed(self, output_path: str):
@@ -2768,6 +3209,7 @@ class MainWindow(QMainWindow):
     def _job_failed(self, error: str):
         self.subtitle_pipeline_active = False
         self.subtitle_pipeline_next = None
+        self._append_activity_log(error, "ERROR")
         if self.active_job:
             self.active_job.status = "cancelled" if "hủy" in error.lower() else "failed"
             self.active_job.error = error
@@ -2958,13 +3400,24 @@ class MainWindow(QMainWindow):
         self.cookie_ready_widget.hide()
 
     def cancel_active_job(self):
+        # Also cancel a queued hand-off between URL inspection and download.
+        # Without this, clicking cancel in that short gap looked like it did nothing.
+        self.pending_download_info = None
+        self.pending_cookie_browser = None
+        self.pending_cookie_file = None
+        self.subtitle_pipeline_active = False
+        self.subtitle_pipeline_next = None
         if self.active_worker and self.active_worker.isRunning():
             self.cancel_job_button.setEnabled(False)
             if self.job_dialog_cancel:
                 self.job_dialog_cancel.setEnabled(False)
             self.job_label.setText("Đang hủy tác vụ…")
             self._job_stage_changed("Đang yêu cầu FFmpeg/downloader dừng an toàn")
+            self._append_activity_log("Đã gửi yêu cầu hủy tới tiến trình đang chạy", "CANCEL")
             self.active_worker.requestInterruption()
+            return
+        self._append_activity_log("Đã hủy tác vụ đang chờ", "CANCEL")
+        self._hide_job_dialog()
 
     def toggle_play(self):
         if not self.current_media_path:
@@ -2979,10 +3432,14 @@ class MainWindow(QMainWindow):
         self.project.rights_confirmed = checked
 
     def _mode_changed(self, mode):
-        if mode != "Offline":
-            self.statusBar().showMessage(f"Chế độ {mode}: sẽ yêu cầu cấu hình provider và duyệt chi phí trước khi chạy")
-        else:
-            self.statusBar().showMessage("Chế độ Offline · Không phát sinh quota")
+        details = {
+            "Tiết kiệm": "Dịch local nhanh hơn · ít beam hơn · không phát sinh quota",
+            "Cân bằng": "Dịch local cân bằng tốc độ và độ mượt · không phát sinh quota",
+            "Chất lượng cao": "Dịch local kỹ hơn · chậm hơn nhưng ưu tiên câu tự nhiên · không phát sinh quota",
+            "Tùy chỉnh": "Dịch local theo cấu hình cân bằng hiện tại · không phát sinh quota",
+            "Offline": "Dịch local · Không phát sinh quota",
+        }
+        self.statusBar().showMessage(details.get(mode, details["Offline"]), 5000)
 
     def run_quality_gate(self):
         if not self.project.asset.path:
@@ -3041,19 +3498,24 @@ class MainWindow(QMainWindow):
         self.project.settings.source_language = self.source_language.currentText()
         self.project.settings.target_language = self.target_language.currentText()
         self.project.settings.processing_mode = self.processing_mode.currentText()
+        self.project.settings.tts_style = self.tts_style.currentData() or "natural"
         self.project.settings.subtitles_enabled = self.subtitles_enabled.isChecked()
         self.project.settings.dubbing_enabled = self.dubbing_enabled.isChecked()
         self.project.settings.subtitle_position = self.subtitle_position.currentText()
         self.project.settings.subtitle_style = self.subtitle_style.currentText()
+        self.project.settings.edit_aspect_ratio = self.edit_controls["Tỷ lệ khung hình"].currentText()
+        self.project.settings.edit_speed = self.edit_speed.value()
+        self.project.settings.edit_frame = self.edit_controls["Khung / nền"].currentText()
+        self.project.settings.edit_color = self.edit_controls["Màu sắc"].currentText()
+        self.project.settings.old_subtitle_mode = self.subtitle_old_mode.currentText()
+        self.project.settings.audio_mode = self.edit_audio_mode.currentText()
+        self.project.settings.replacement_audio_fit = self.replacement_audio_fit.currentText()
         self.project.settings.short_duration_seconds = self.short_duration.value()
         self.project.settings.short_aspect_ratio = self.short_ratio.currentText()
         self.project.settings.performance_profile = self.performance_profile.currentData() or "weak"
         self.project.settings.stt_segment_seconds = getattr(self, "stt_segment_seconds", 600)
         self.project.settings.export_preset = self.export_preset.currentText()
         self.project.settings.rights_note = self.rights_note.text().strip()
-        self.project.settings.title_text = self.title_text.text().strip()
-        self.project.settings.title_width = self.title_width.value()
-        self.project.settings.title_height = self.title_height.value()
 
     def import_srt(self):
         selected, _ = QFileDialog.getOpenFileName(self, "Import phụ đề", "", "SubRip Subtitle (*.srt)")
@@ -3124,8 +3586,14 @@ class MainWindow(QMainWindow):
                 self.subtitle_table.setItem(row, translation_column, QTableWidgetItem(translated[row].text.replace("\n", " ⏎ ")))
         self.subtitle_table.blockSignals(False)
         issues = validate_cues(cues, self.project.asset.duration_ms)
+        missing_translation = self._translation_missing_count()
         if cues:
-            self.subtitle_summary.setText(f"{len(cues)} cue · {len(issues)} cảnh báo" + (f" · {issues[0]}" if issues else " · Timeline hợp lệ"))
+            summary = f"{len(cues)} cue · {len(issues)} cảnh báo"
+            if missing_translation:
+                summary += f" · thiếu {missing_translation} bản dịch, hãy tạo lại"
+            else:
+                summary += f" · {issues[0]}" if issues else " · Timeline hợp lệ"
+            self.subtitle_summary.setText(summary)
         else:
             self.subtitle_summary.setText("Chưa có cue. Import SRT hoặc thêm thủ công.")
 

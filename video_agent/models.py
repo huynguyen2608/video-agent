@@ -69,6 +69,7 @@ class PipelineSettings:
     source_language: str = "Tự động nhận diện"
     target_language: str = "Tiếng Việt"
     processing_mode: str = "Offline"
+    tts_style: str = "natural"
     subtitles_enabled: bool = True
     dubbing_enabled: bool = False
     keep_original_audio: bool = True
@@ -83,6 +84,20 @@ class PipelineSettings:
     title_text: str = ""
     title_width: int = 200
     title_height: int = 40
+    logo_path: str = ""
+    logo_x: int = 24
+    logo_y: int = 24
+    logo_width: int = 120
+    logo_height: int = 60
+    logo_border_color: str = "Vàng"
+    replacement_audio_path: str = ""
+    replacement_audio_fit: str = "Cắt cuối"
+    edit_aspect_ratio: str = "Giữ nguyên"
+    edit_speed: float = 1.0
+    edit_frame: str = "Không"
+    edit_color: str = "Gốc"
+    old_subtitle_mode: str = "Không che phụ đề cũ"
+    audio_mode: str = "Giữ âm thanh gốc"
 
 
 @dataclass

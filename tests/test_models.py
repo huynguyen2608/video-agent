@@ -16,6 +16,9 @@ class ProjectPersistenceTests(unittest.TestCase):
         project.settings.target_language = "Tiếng Anh"
         project.settings.performance_profile = "weak"
         project.settings.stt_segment_seconds = 600
+        project.settings.replacement_audio_path = r"C:\Audio\background.mp3"
+        project.settings.replacement_audio_fit = "Lặp nhạc"
+        project.settings.edit_aspect_ratio = "9:16"
         project.settings.export_preset = "TikTok / Reels · 9:16"
         project.settings.rights_note = "Được chủ sở hữu cho phép biên tập"
         project.subtitle_cues = [SubtitleCue(1000, 2500, "Xin chào")]
@@ -33,6 +36,9 @@ class ProjectPersistenceTests(unittest.TestCase):
         self.assertEqual(restored.settings.target_language, "Tiếng Anh")
         self.assertEqual(restored.settings.performance_profile, "weak")
         self.assertEqual(restored.settings.stt_segment_seconds, 600)
+        self.assertEqual(restored.settings.replacement_audio_path, r"C:\Audio\background.mp3")
+        self.assertEqual(restored.settings.replacement_audio_fit, "Lặp nhạc")
+        self.assertEqual(restored.settings.edit_aspect_ratio, "9:16")
         self.assertEqual(restored.settings.export_preset, "TikTok / Reels · 9:16")
         self.assertEqual(restored.settings.rights_note, "Được chủ sở hữu cho phép biên tập")
         self.assertEqual(restored.subtitle_cues[0].text, "Xin chào")
